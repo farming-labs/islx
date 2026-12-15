@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.31
+
+- `defineHostElement(Component, render)` (`@farm.js/islx/react`) declares the one element a
+  component renders on the server, such as a framework link's anchor that its router drives without
+  hydrating it. A server tree holds that element in place of the component, which it used to keep
+  as server HTML in an `<f-html>` part with `display: contents` whenever the component called
+  hooks. A parent's child selectors (`> *`, `:first-child`, Tailwind's `divide-x` and `first:`)
+  now reach the element. `getHostElement(type)` reads the declaration, for a framework with a
+  resolver of its own. Components that are not declared resolve as before.
+
 ## 0.0.30
 
 - `dispose(scope)` on the runtime from `createIslandRuntime` (`@farm.js/islx/islands/client`)
