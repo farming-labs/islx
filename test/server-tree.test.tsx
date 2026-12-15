@@ -4,7 +4,7 @@ import { createRoot, hydrateRoot } from "react-dom/client";
 import { renderToReadableStream } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getValueStore } from "@farm.js/islx/client";
-import { createIsland } from "@farm.js/islx/react";
+import { createIsland, defineHostElement } from "@farm.js/islx/react";
 import {
   createHydrationRuntime,
   createServerHtml,
@@ -202,6 +202,13 @@ async function LinkPage() {
   );
 }
 
+// Calls a hook too, and declares the anchor it renders on the server, as Farm's Link does.
+function NavLinkSource(props: React.ComponentProps<"a">) {
+  useId();
+  return <a {...props} data-link="" />;
+}
+const NavLink = defineHostElement(NavLinkSource, (props) => <a {...props} data-link="" />);
+
 const CLONED_LINKS = [
   '<a href="/docs" class="button">Read the docs</a>',
   '<a href="/blog" class="slot">Blog</a>',
@@ -374,6 +381,69 @@ describe("server tree pages", () => {
     expect(container.querySelector("#island")!.textContent).toBe("1");
     await click(container, "#header");
     expect(container.querySelector("#page")!.textContent).toBe("tree:open");
+  });
+
+  it("holds a component declared with defineHostElement as its element, with no <f-html> around it", async () => {
+    async function Page() {
+      return (
+        <>
+          <nav className="links">
+            {["docs", "blog"].map((name) => (
+              <NavLink key={name} href={`/${name}`} className={name}>
+                <strong>{name}</strong>
+              </NavLink>
+            ))}
+          </nav>
+          <PageButton label="tree" />
+        </>
+      );
+    }
+    const html = await renderPage(<Page />);
+    expect(html).not.toContain("<f-html");
+    expect(html).toMatch(
+      /<nav class="links"[^>]*><a href="\/docs" class="docs" data-link=""><strong>docs<\/strong><\/a><a href="\/blog" class="blog" data-link="">/,
+    );
+
+    const { container, errors } = await hydratePage(html);
+    expect(errors).toEqual([]);
+    const links = Array.from(container.querySelectorAll("nav.links > a"), (link) => link.outerHTML);
+    expect(links).toEqual([
+      '<a href="/docs" class="docs" data-link=""><strong>docs</strong></a>',
+      '<a href="/blog" class="blog" data-link=""><strong>blog</strong></a>',
+    ]);
+    await click(container, "#header");
+    expect(container.querySelector("#page")!.textContent).toBe("tree:open");
+  });
+
+  it("holds a memo of a component declared with defineHostElement as its element", async () => {
+    const MemoNavLink = React.memo(NavLink);
+    async function Page() {
+      return (
+        <nav>
+          <MemoNavLink href="/docs">Docs</MemoNavLink>
+        </nav>
+      );
+    }
+    const html = await renderPage(<Page />);
+    expect(html).not.toContain("<f-html");
+    expect(html).toContain('<a href="/docs" data-link="">Docs</a>');
+    const { errors } = await hydratePage(html);
+    expect(errors).toEqual([]);
+  });
+
+  it("keeps a component declared with defineHostElement as server HTML when its element cannot be represented", async () => {
+    async function Page() {
+      return (
+        <NavLink href="/docs" onClick={() => {}}>
+          Docs
+        </NavLink>
+      );
+    }
+    const html = await renderPage(<Page />);
+    expect(html).toMatch(/<f-html[^>]*><a href="\/docs" data-link="">Docs<\/a><\/f-html>/);
+
+    const { errors } = await hydratePage(html);
+    expect(errors).toEqual([]);
   });
 
   it("keeps server HTML a client component renders only later, such as a closed folder's icon", async () => {

@@ -117,6 +117,29 @@ export function getClientReference(type: unknown): ClientReference | undefined {
   return (type as Record<symbol, ClientReference | undefined>)[CLIENT_REFERENCE];
 }
 
+const HOST_ELEMENT = Symbol.for("islx.react.host-element");
+
+/** The element a component renders on the server, from its props alone. */
+export type HostElementRender = (props: Record<string, unknown>) => React.ReactElement;
+
+/**
+ * Declares the one host element a component renders on the server, such as a framework link's
+ * anchor that its router drives without hydrating it. A server tree holds that element in place
+ * of the component, which it would otherwise keep as server HTML in an `<f-html>` part when the
+ * component calls hooks, so a parent's child selectors (`> *`, `:first-child`) still reach it.
+ * Returns the component.
+ */
+export function defineHostElement<T extends object>(component: T, render: HostElementRender): T {
+  Object.defineProperty(component, HOST_ELEMENT, { value: render });
+  return component;
+}
+
+/** How a component declared with `defineHostElement` renders, or undefined for any other type. */
+export function getHostElement(type: unknown): HostElementRender | undefined {
+  if (!type || (typeof type !== "function" && typeof type !== "object")) return undefined;
+  return (type as Record<symbol, HostElementRender | undefined>)[HOST_ELEMENT];
+}
+
 // Kept in their own module, so a page that hydrates islands loads them without the rest of this one.
 export { getContexts, isolateIslands, withinClientRoot } from "./contexts";
 

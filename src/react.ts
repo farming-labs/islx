@@ -6,8 +6,11 @@
 export {
   IslandsProvider,
   createIsland,
+  defineHostElement,
+  getHostElement,
   isolateIslands,
   withinClientRoot,
+  type HostElementRender,
   type IslandRenderState,
 } from "./react/island";
 export type { IslandStrategy } from "./client/schedule";
