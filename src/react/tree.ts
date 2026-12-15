@@ -10,8 +10,9 @@
  *
  * Anything the resolver cannot represent (a server component that calls hooks, a class component,
  * an unknown element type) renders as server HTML inside `<f-html>`, whose own client components
- * hydrate as islands. A client component whose props cannot be sent fails the render there, as
- * under React Server Components.
+ * hydrate as islands. A component declared with `defineHostElement` resolves to the element it
+ * renders instead. A client component whose props cannot be sent fails the render there, as under
+ * React Server Components.
  */
 import * as React from "react";
 import { NOT_A_VALUE, decodeTagged, encodeLeaf } from "../protocol/codec";
@@ -26,7 +27,7 @@ import {
 } from "../protocol/wire";
 import { createServerReference } from "../client/actions";
 import { getValueStore, type ValueStore } from "../client/value-store";
-import { getClientReference, getIslandServerHook, isolateIslands } from "./island";
+import { getClientReference, getHostElement, getIslandServerHook, isolateIslands } from "./island";
 import { treeListeners, type TreeUpdateListener } from "./tree-updates";
 
 const MEMO_TYPE = Symbol.for("react.memo");
@@ -724,12 +725,22 @@ function resolveElementType(
     );
   }
 
+  const hostElement = getHostElement(type);
+  if (hostElement) {
+    const rendered = hostElement(props) as React.ReactElement<Record<string, unknown>>;
+    return resolveElement(
+      state,
+      key === null ? rendered : React.cloneElement(rendered, { key }),
+      context,
+    );
+  }
+
   let forwardRef = false;
   while (type && typeof type === "object") {
     const typeOf = (type as { $$typeof?: symbol }).$$typeof;
     if (typeOf === MEMO_TYPE) {
       type = (type as { type: unknown }).type;
-      if (getClientReference(type)) {
+      if (getClientReference(type) || getHostElement(type)) {
         return resolveElement(
           state,
           React.createElement(type as React.ComponentType<any>, {
