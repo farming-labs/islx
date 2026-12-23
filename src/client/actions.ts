@@ -10,7 +10,12 @@
 import { decode, encode, type EncodeOptions } from "../protocol/codec";
 import { emit } from "./hooks";
 import { readStreamedResult } from "./result-stream";
-import { state, type ClientReference } from "./action-state";
+import {
+  state,
+  type ActionRequestInit,
+  type ActionResponseError,
+  type ClientReference,
+} from "./action-state";
 import { getActionElementReviver, type RenderedElementsPayload } from "./element-reviver";
 import {
   ACTION_HEADER,
@@ -39,6 +44,8 @@ export {
   type ActionCall,
   type ActionInterceptor,
   type ActionNavigator,
+  type ActionRequestInit,
+  type ActionResponseError,
 } from "./action-state";
 
 /**
@@ -113,7 +120,11 @@ function isTemporaryValue(value: unknown): boolean {
   return typeof value === "function" || (!!value && typeof value === "object");
 }
 
-async function call(reference: ClientReference, args: unknown[]): Promise<unknown> {
+async function call(
+  reference: ClientReference,
+  args: unknown[],
+  request?: ActionRequestInit,
+): Promise<unknown> {
   const all = [...reference.bound, ...args];
   // Values the codec cannot carry go as their index: the action may only return them, and the
   // result names them by index again.
@@ -137,7 +148,7 @@ async function call(reference: ClientReference, args: unknown[]): Promise<unknow
   };
   const single = all.length === 1 && all[0] instanceof FormData ? all[0] : null;
   let body: BodyInit;
-  const headers: Record<string, string> = { [ACTION_HEADER]: reference.id };
+  const headers: Record<string, string> = { ...request?.headers, [ACTION_HEADER]: reference.id };
   if (single) {
     // A form's fields travel as the form does; the sealed values ride along in one field.
     const form = new FormData();
@@ -192,7 +203,11 @@ async function call(reference: ClientReference, args: unknown[]): Promise<unknow
     location.reload();
     return STALE;
   }
-  if (!response.ok) throw new Error(`Server action failed: ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`Server action failed: ${response.status}`) as ActionResponseError;
+    error.response = response;
+    throw error;
+  }
   // A result with promises or streams in it streams: its first line is the result.
   const streamed = (response.headers.get("content-type") ?? "").startsWith(RESULT_STREAM_TYPE)
     ? await readStreamedResult(
@@ -237,15 +252,15 @@ function createReference(reference: ClientReference): AnyFunction {
   const fn = (...args: unknown[]) => {
     const { id, name } = reference;
     let startedAt = 0;
-    const run = async () => {
+    const run = async (request?: ActionRequestInit) => {
       emit("action", { id, name });
       startedAt = performance.now();
       reference.redirect = undefined;
-      return call(reference, args);
+      return call(reference, args, request);
     };
     // The calls before this one, as they stand now: `next` may run after this call has queued.
     const previous = client.queue;
-    const queued = () => previous.then(run);
+    const queued = (request?: ActionRequestInit) => previous.then(() => run(request));
     // The interceptor sees the call when it is made (a framework may read what it was doing then),
     // and `next` sends it in turn.
     const interceptor = client.interceptor;
@@ -254,8 +269,8 @@ function createReference(reference: ClientReference): AnyFunction {
       sent = queued();
     } else {
       let stale = false;
-      const next = () =>
-        queued().then((value) => {
+      const next = (request?: ActionRequestInit) =>
+        queued(request).then((value) => {
           if (value === STALE) stale = true;
           return value;
         });

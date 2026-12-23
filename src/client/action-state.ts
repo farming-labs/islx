@@ -23,14 +23,26 @@ export interface ActionCall {
   args: readonly unknown[];
 }
 
+/** What an interceptor adds to the request it sends. */
+export interface ActionRequestInit {
+  /** Headers sent with the call. islx's own headers win over one of the same name. */
+  headers?: Record<string, string>;
+}
+
+/** What a call rejects with when the server answers it with an error status. */
+export interface ActionResponseError extends Error {
+  response: Response;
+}
+
 /**
  * Wraps every server action call: call `next` to make the request, and return what the caller
  * gets. A framework uses it to unwrap what its own server side adds to a result (cache
- * invalidations, a query's cache entry) or to turn a returned error back into one it throws.
+ * invalidations, a query's cache entry), to turn a returned error back into one it throws, or to
+ * send a header its server checks before the action runs, such as the page's deployment.
  */
 export type ActionInterceptor = (
   call: ActionCall,
-  next: () => Promise<unknown>,
+  next: (request?: ActionRequestInit) => Promise<unknown>,
 ) => Promise<unknown>;
 
 /** @internal A reference's id, sealed values, bound arguments and name. */

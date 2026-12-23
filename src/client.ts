@@ -12,6 +12,8 @@ export {
   type ActionCall,
   type ActionInterceptor,
   type ActionNavigator,
+  type ActionRequestInit,
+  type ActionResponseError,
 } from "./client/action-state";
 export { enhanceForms } from "./client/forms";
 export {
