@@ -5,6 +5,7 @@ import {
   decodeActionReference,
   setActionInterceptor,
   setActionNavigator,
+  type ActionResponseError,
 } from "@farm.js/islx/client";
 
 type Sent = { headers: Record<string, string>; body: BodyInit };
@@ -194,6 +195,34 @@ describe("an action interceptor", () => {
       "end one",
       "end two",
     ]);
+  });
+
+  it("adds headers to the request, for calls that wait their turn and for forms too", async () => {
+    const sent = mockFetch(() => json({ result: null }));
+    setActionInterceptor((call, next) =>
+      next({ headers: { "x-release": `for ${call.id}`, "F-Action": "not-the-action" } }),
+    );
+    const form = new FormData();
+    form.append("title", "x");
+    await Promise.all([createServerReference("one")(1), createServerReference("two")(form)]);
+    expect(sent.map(({ headers }) => headers)).toEqual([
+      { "x-release": "for one", "F-Action": "one", "content-type": "text/plain;charset=UTF-8" },
+      // The browser writes a form's content type, with its boundary.
+      { "x-release": "for two", "F-Action": "two" },
+    ]);
+  });
+
+  it("gets the response of a call the server refused", async () => {
+    mockFetch(() => new Response("", { status: 409, headers: { "x-release": "b" } }));
+    const refused: unknown[] = [];
+    setActionInterceptor((_call, next) =>
+      next().catch((error: ActionResponseError) => {
+        refused.push(error.response.status, error.response.headers.get("x-release"));
+        throw error;
+      }),
+    );
+    await expect(createServerReference("refused")()).rejects.toThrow("Server action failed: 409");
+    expect(refused).toEqual([409, "b"]);
   });
 
   it("does not hold the page back from reloading for an action this deploy does not know", async () => {

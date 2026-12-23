@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- An action interceptor can add headers to the request it sends: `next({ headers })`. A framework
+  uses it to name the deployment that rendered the page, so its server can refuse a call from a
+  page left open across a deploy before the action runs. islx's own headers win. When the server
+  answers a call with an error status, the error it rejects with carries the `response`. Calling
+  `next()` works as before.
+
 ## 0.0.31
 
 - `defineHostElement(Component, render)` (`@farm.js/islx/react`) declares the one element a
