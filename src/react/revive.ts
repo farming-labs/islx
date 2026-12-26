@@ -6,6 +6,7 @@
  */
 import * as React from "react";
 import { createServerReference } from "../client/actions";
+import { hasArrived } from "../client/streamed-script";
 import { getValueStore, type ValueStore } from "../client/value-store";
 import { NOT_A_VALUE, decode, decodeTagged, resolveCycle, setOwn } from "../protocol/codec";
 import { fromStreamSteps, type StreamStep } from "../protocol/stream";
@@ -305,6 +306,17 @@ const pendingPromises = new Map<
 >();
 let promiseObserver: MutationObserver | null = null;
 
+function settleArrivedPromises(): void {
+  for (const [name, entry] of pendingPromises) {
+    const found = findPromiseScript(entry.container, name);
+    if (found && hasArrived(found)) entry.settle(found);
+  }
+  if (pendingPromises.size === 0) {
+    promiseObserver?.disconnect();
+    promiseObserver = null;
+  }
+}
+
 // The island's document, then the page: an island read from a parsed response (kept across a
 // refresh) ends up on the page, where its outcome streams in.
 function findPromiseScript(container: Element, name: string): Element | null {
@@ -424,7 +436,7 @@ function islandPromise(
     }
   };
   const script = findPromiseScript(container, name);
-  if (script) {
+  if (script && hasArrived(script)) {
     readOutcome(script, container, values, place, settle);
     return thenable;
   }
@@ -437,22 +449,13 @@ function islandPromise(
       readOutcome(found, container, values, place, settle);
     },
   });
+  const page = globalThis.document ?? container.ownerDocument;
   if (!promiseObserver && typeof MutationObserver === "function") {
-    promiseObserver = new MutationObserver(() => {
-      for (const [pendingName, entry] of pendingPromises) {
-        const found = findPromiseScript(entry.container, pendingName);
-        if (found) entry.settle(found);
-      }
-      if (pendingPromises.size === 0) {
-        promiseObserver?.disconnect();
-        promiseObserver = null;
-      }
-    });
-    promiseObserver.observe(globalThis.document ?? container.ownerDocument, {
-      childList: true,
-      subtree: true,
-    });
+    promiseObserver = new MutationObserver(settleArrivedPromises);
+    promiseObserver.observe(page, { childList: true, subtree: true });
   }
+  // No node follows a script that ends the document.
+  page.addEventListener("DOMContentLoaded", settleArrivedPromises, { once: true });
   return thenable;
 }
 

@@ -8,6 +8,7 @@
  */
 import { emit } from "../client/hooks";
 import type { IslandStrategy, scheduleHydration } from "../client/schedule";
+import { hasArrived } from "../client/streamed-script";
 import { getValueStore, type ValueStore } from "../client/value-store";
 import { decode } from "../protocol/codec";
 import {
@@ -113,7 +114,9 @@ function insideAnotherIsland(container: Element, scope: ParentNode): boolean {
 function awaitsProps(container: Element): boolean {
   if (container.ownerDocument.readyState !== "loading") return false;
   const id = container.getAttribute("props");
-  return !!id && !findPropsScript(container, id);
+  if (!id) return false;
+  const script = findPropsScript(container, id);
+  return !script || !hasArrived(script);
 }
 
 async function readProps(
