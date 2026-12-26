@@ -204,6 +204,19 @@ describe("held values", () => {
       expect(() => store.resolve({ $: "r", v: key })).not.toThrow();
   });
 
+  it("reads a value once it is used, when a split response has sent all of it", () => {
+    const store = createValueStore();
+    const value = "a value the response splits";
+    const key = hashValue(value);
+    const root = document.createElement("div");
+    root.innerHTML = `<script type="f/value" name="${key}">"a val</script>`;
+    // An island before it reads the page's values meanwhile.
+    store.ingest(root);
+    root.querySelector("script")!.textContent = JSON.stringify(value);
+    store.ingest(root);
+    expect(store.resolve({ $: "r", v: key })).toBe(value);
+  });
+
   it("refuses a value that refers to itself", () => {
     const store = createValueStore();
     const key = hashValue("x");

@@ -8,6 +8,7 @@ import { hydrateRoot, type Root } from "react-dom/client";
 import { setActionElementReviver } from "../client/element-reviver";
 import { emit } from "../client/hooks";
 import type { IslandStrategy, scheduleHydration } from "../client/schedule";
+import { hasArrived } from "../client/streamed-script";
 import type { ValueStore } from "../client/value-store";
 import {
   ID_POSITION_ATTRIBUTE,
@@ -112,7 +113,9 @@ const PENDING_BOUNDARY = "$?";
 function awaitsProps(container: Element): boolean {
   if (container.ownerDocument.readyState !== "loading") return false;
   const id = container.getAttribute("props");
-  return !!id && !findPropsScript(container, id);
+  if (!id) return false;
+  const script = findPropsScript(container, id);
+  return !script || !hasArrived(script);
 }
 
 function awaitsStreamedContent(container: Element): boolean {

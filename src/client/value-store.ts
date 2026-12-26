@@ -40,7 +40,8 @@ export interface ValueStore {
 }
 
 interface Entry {
-  json: string;
+  /** Read once an island needs the value: what names it follows it, so its text has arrived. */
+  script?: Element;
   state: "raw" | "resolving" | "resolved";
   value?: unknown;
 }
@@ -60,14 +61,15 @@ export function createValueStore(): ValueStore {
     entry.state = "resolving";
     try {
       // JSON.parse keeps a "__proto__" key as an own property: untagged JSON needs no walk.
-      const parsed = JSON.parse(entry.json);
-      entry.value = entry.json.includes(`"${TAG}"`) ? resolve(parsed) : parsed;
+      const json = entry.script?.textContent || "null";
+      const parsed = JSON.parse(json);
+      entry.value = json.includes(`"${TAG}"`) ? resolve(parsed) : parsed;
     } catch (error) {
       entry.state = "raw";
       throw error;
     }
     entry.state = "resolved";
-    entry.json = "";
+    entry.script = undefined;
     return entry.value;
   };
 
@@ -102,7 +104,7 @@ export function createValueStore(): ValueStore {
         read.add(script);
         const key = script.getAttribute("name") ?? "";
         if (VALUE_KEY_PATTERN.test(key) && !entries.has(key)) {
-          entries.set(key, { json: script.textContent || "null", state: "raw" });
+          entries.set(key, { script, state: "raw" });
         }
       }
     },

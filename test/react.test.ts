@@ -608,6 +608,41 @@ describe("islands", () => {
     }
   });
 
+  it.each([0, 9])(
+    "wait for props the response splits after %i characters, instead of hydrating without them",
+    async (split) => {
+      const markup = await html(h(CounterIsland, { start: 4, label: "split" }));
+      const props = /(<script type="f\/props"[^>]*>)(.*?)<\/script>/.exec(markup)!;
+      // The parser adds a script before its text, and the text in pieces.
+      document.body.innerHTML = markup.replace(props[2]!, "");
+      const script = document.querySelector('script[type="f/props"]')!;
+      const text = document.createTextNode(props[2]!.slice(0, split));
+      script.append(text);
+      const readyState = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+      const report = vi.fn();
+      const islands = runtime({ report });
+      try {
+        await act(async () => {
+          await islands.hydrate(document);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+        expect(islands.rootCount()).toBe(0);
+        text.data = props[2]!;
+        await act(async () => document.body.append("next"));
+        await vi.waitFor(async () => {
+          await act(async () => {});
+          expect(islands.rootCount()).toBe(1);
+        });
+        const button = document.querySelector<HTMLButtonElement>("[data-counter=split]")!;
+        await act(async () => button.click());
+        expect(button.textContent).toBe("split 5");
+        expect(report).not.toHaveBeenCalled();
+      } finally {
+        readyState.mockRestore();
+      }
+    },
+  );
+
   it("hydrate an island React reveals after the document is parsed", async () => {
     // React batches reveals, so staged Suspense content can still wait once parsing has ended.
     document.body.innerHTML = `<main><!--$?--><template id="B:0"></template>loading<!--/$--></main><div hidden id="S:0">${await html(h(CounterIsland, { start: 0, label: "revealed" }))}</div>`;
@@ -1140,6 +1175,55 @@ describe("promises in islands", () => {
     expect(document.querySelector("q")!.textContent).toBe("late");
     expect(like.textContent).toBe("likes 1");
   });
+
+  it.each([
+    [0, "a node"],
+    [9, "a node"],
+    [9, "the end of the document"],
+  ])(
+    "settle once their outcome is whole, when the response splits it after %i characters before %s",
+    async (split, next) => {
+      const markup = await html(h(QuoteIsland, { quote: later({ text: "whole" }) }));
+      const outcome = /(<script type="f\/promise"[^>]*>)(.*?)<\/script>/.exec(markup)!;
+      const errors = spyErrors();
+      const listen = vi.spyOn(document, "addEventListener");
+      await mount(markup.replace(outcome[0], ""));
+      const like = document.querySelector<HTMLButtonElement>("[data-like]")!;
+      await act(async () => like.click());
+      const readyState = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+      try {
+        // The parser adds a script before its text, and the text in pieces.
+        const staged = document.createElement("div");
+        staged.innerHTML = `${outcome[1]}</script>`;
+        const text = document.createTextNode(outcome[2]!.slice(0, split));
+        staged.firstElementChild!.append(text);
+        await act(async () => {
+          document.body.append(staged);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        text.data = outcome[2]!;
+        await act(async () => {
+          if (next === "a node") {
+            document.body.append("next");
+          } else {
+            readyState.mockReturnValue("interactive");
+            // Not dispatched: runtimes of earlier tests listen on this document too.
+            for (const [type, listener] of listen.mock.calls) {
+              if (type === "DOMContentLoaded") (listener as () => void)();
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(errors()).toEqual([]);
+        expect(document.querySelector("q")!.textContent).toBe("whole");
+        // A promise that rejects puts the server HTML back, without the click.
+        expect(like.textContent).toBe("likes 1");
+      } finally {
+        listen.mockRestore();
+        readyState.mockRestore();
+      }
+    },
+  );
 
   it("send the values their outcome holds", async () => {
     const big = { rows: Array.from({ length: 80 }, (_, row) => ({ row, label: `row ${row}` })) };

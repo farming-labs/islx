@@ -7,6 +7,10 @@
   page left open across a deploy before the action runs. islx's own headers win. When the server
   answers a call with an error status, the error it rejects with carries the `response`. Calling
   `next()` works as before.
+- An island and a promise wait for all of their data when the network splits a streamed page inside
+  it. The browser could read a script the parser had added before its text, or with a part of it: a
+  promise that resolved on the server then rejected for good, and an island failed to hydrate or
+  hydrated with empty props. Values shared between islands are read once an island uses them.
 
 ## 0.0.31
 

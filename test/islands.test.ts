@@ -274,6 +274,34 @@ describe("createIslandRuntime", () => {
     expect(received!.tags).toEqual(counterProps.tags);
   });
 
+  it.each([0, 9])("waits for props the response splits after %i characters", async (split) => {
+    serverPage(
+      renderIslandMarkup({
+        src: "/src/counter.ts",
+        export: "Counter",
+        id: "i0",
+        props: counterProps as unknown as Record<string, unknown>,
+        html: Counter.render(counterProps),
+      }),
+    );
+    const script = document.querySelector('script[type="f/props"]')!;
+    const whole = script.textContent!;
+    script.textContent = whole.slice(0, split);
+    const readyState = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+    const report = vi.fn();
+    const runtime = runtimeFor({ "/src/counter.ts": { Counter } }, tiny, report);
+    try {
+      await runtime.hydrate();
+      expect(document.querySelector("f-island")!.hasAttribute("hydrated")).toBe(false);
+      script.textContent = whole;
+      await runtime.hydrate();
+      expect(document.querySelector("f-island")!.hasAttribute("hydrated")).toBe(true);
+      expect(report).not.toHaveBeenCalled();
+    } finally {
+      readyState.mockRestore();
+    }
+  });
+
   it("tells the renderer which island it hydrates, so page-wide keys can be namespaced", async () => {
     serverPage(
       renderIslandMarkup({
