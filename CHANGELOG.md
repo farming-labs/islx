@@ -11,6 +11,9 @@
   it. The browser could read a script the parser had added before its text, or with a part of it: a
   promise that resolved on the server then rejected for good, and an island failed to hydrate or
   hydrated with empty props. Values shared between islands are read once an island uses them.
+- An action call goes to the page it was made on. A call that waited for an earlier one was sent to
+  the page the browser had moved to by then, where a static host answered it with a 405 and the
+  call failed.
 
 ## 0.0.31
 
