@@ -79,6 +79,33 @@ describe("client references", () => {
     expect(form.has("$F_BOUND")).toBe(false);
   });
 
+  it("go to the page they were made on, also after a navigation", async () => {
+    const page = { href: "https://app.test/form" };
+    vi.stubGlobal("location", page);
+    const urls: string[] = [];
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        urls.push(url);
+        await answered;
+        return json({ result: "saved" });
+      }),
+    );
+    const save = createServerReference("page-id");
+    const first = save(1);
+    // Waits for the first call, which ends after the user left the page.
+    const second = save(2);
+    await vi.waitFor(() => expect(urls).toHaveLength(1));
+    page.href = "https://app.test/static";
+    answer();
+    expect(await Promise.all([first, second])).toEqual(["saved", "saved"]);
+    expect(urls).toEqual(["https://app.test/form", "https://app.test/form"]);
+    await save(3);
+    expect(urls[2]).toBe("https://app.test/static");
+  });
+
   it("run calls one at a time, in order, even when one fails", async () => {
     const order: string[] = [];
     let release!: () => void;

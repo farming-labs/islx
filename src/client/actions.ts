@@ -123,6 +123,7 @@ function isTemporaryValue(value: unknown): boolean {
 async function call(
   reference: ClientReference,
   args: unknown[],
+  page: string,
   request?: ActionRequestInit,
 ): Promise<unknown> {
   const all = [...reference.bound, ...args];
@@ -193,7 +194,7 @@ async function call(
       body = form;
     }
   }
-  const response = await fetch(location.href, {
+  const response = await fetch(page, {
     method: "POST",
     headers,
     body,
@@ -252,11 +253,14 @@ function createReference(reference: ClientReference): AnyFunction {
   const fn = (...args: unknown[]) => {
     const { id, name } = reference;
     let startedAt = 0;
+    // A call goes to the page it was made on. One that waits in the queue may be sent after a
+    // navigation, and the page there may not take calls: a static host refuses a POST to a file.
+    const page = location.href;
     const run = async (request?: ActionRequestInit) => {
       emit("action", { id, name });
       startedAt = performance.now();
       reference.redirect = undefined;
-      return call(reference, args, request);
+      return call(reference, args, page, request);
     };
     // The calls before this one, as they stand now: `next` may run after this call has queued.
     const previous = client.queue;
