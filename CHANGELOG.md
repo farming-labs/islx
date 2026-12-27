@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.32
 
 - An action interceptor can add headers to the request it sends: `next({ headers })`. A framework
   uses it to name the deployment that rendered the page, so its server can refuse a call from a
