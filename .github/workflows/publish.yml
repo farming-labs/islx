@@ -1,0 +1,66 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  # Publishes the version in main's package.json, for a release whose tag comes later.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # npm trusted publishing exchanges the job's OIDC token for a publish credential.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check this is an unpublished release on main
+        id: release
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the package version $version."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$(git rev-parse HEAD) is not on main. Publish a merged release commit."
+            exit 1
+          fi
+          if [ "$(npm view "@farm.js/islx@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "@farm.js/islx@$version is already on npm."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        if: steps.release.outputs.publish
+
+      # Node.js 24 bundles an npm that supports trusted publishing (11.5.1 or later). No cache: a
+      # release is built from a clean install.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: steps.release.outputs.publish
+        with:
+          node-version: 24
+
+      - run: pnpm install --frozen-lockfile
+        if: steps.release.outputs.publish
+
+      - run: pnpm release:check
+        if: steps.release.outputs.publish
+
+      - run: npm publish
+        if: steps.release.outputs.publish
