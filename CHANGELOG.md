@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.33
+
+- A page hydrates when a client component does not render the Suspense content it got, such as the
+  content of a closed dialog, tab or menu. The browser looked for that content's part of the server
+  tree, did not find it, and left the whole page as server HTML. The server now sends the part
+  after the component, in a Suspense boundary of its own (`late`). When the part failed, the page
+  still hydrates, and the component that shows it later gets the error.
+- A page hydrates when Suspense content was ready at once and its fallback holds a server component
+  that calls hooks, such as a skeleton, or static HTML. React never rendered that fallback, and the
+  browser missed its HTML.
+- A promise among the children of `<Suspense>` renders once. The server's HTML repeated the content
+  around it.
+
 ## 0.0.32
 
 - An action interceptor can add headers to the request it sends: `next({ headers })`. A framework
