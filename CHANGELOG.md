@@ -12,6 +12,14 @@
   browser missed its HTML.
 - A promise among the children of `<Suspense>` renders once. The server's HTML repeated the content
   around it.
+- An island works while Suspense content in its children still streams. The browser rebuilt the
+  children when the island hydrated, missed the content that had not arrived, and failed the island:
+  the fallback stayed for good, and the island hydrated again with every node the page added. It now
+  hydrates at once and shows the content when it arrives.
+- An island that was closed on the server, such as a dialog, shows Suspense content that streams.
+  Children it does not show went into a `<template>`, where React cannot put streamed content. Those
+  that the browser rebuilds now come as `<f-slot name for hidden>`, without their HTML.
+- An island that fails while the page streams stays server HTML, with the content that arrives later.
 
 ## 0.0.32
 

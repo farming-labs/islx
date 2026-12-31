@@ -649,19 +649,7 @@ function IslandPromise({
     ),
     // The value's server output, before its outcome: the browser reads a slot from here when the
     // island did not place it where React wrote the island.
-    slots && slots.elements.size > 0
-      ? React.createElement(
-          SLOT_TEMPLATE_ELEMENT,
-          { key: "slots", htmlFor: island },
-          Array.from(slots.elements.keys(), (slot) =>
-            React.createElement(
-              SLOT_ELEMENT,
-              { key: slot, name: slot, style: slotStyle },
-              slots.trees.get(slot)?.element,
-            ),
-          ),
-        )
-      : null,
+    slots ? unplacedSlots(slots, Array.from(slots.elements.keys()), island) : null,
     React.createElement("script", {
       key: "outcome",
       type: PROMISE_SCRIPT_TYPE,
@@ -675,9 +663,8 @@ function IslandPromise({
 /**
  * The island's props. It renders after the island, so by then the island's id position (`ids`) is
  * known, and which of its element props it placed. The others (a closed panel, a tab not shown
- * yet) render once in a `<template>` after the props, which the browser reads them from when the
- * island shows them; a slot placed later, by a part of the island that suspended first, renders in
- * both places.
+ * yet) render once after the props, which the browser reads them from when the island shows them; a
+ * slot placed later, by a part of the island that suspended first, renders in both places.
  */
 function PropsScript({
   id,
@@ -697,23 +684,40 @@ function PropsScript({
     [ID_POSITION_ATTRIBUTE]: ids.id,
     dangerouslySetInnerHTML: { __html: json },
   });
-  const unplaced = [...slots.elements].filter(([name]) => !slots.placed.has(name));
+  const unplaced = [...slots.elements.keys()].filter((name) => !slots.placed.has(name));
   if (unplaced.length === 0) return script;
+  return React.createElement(React.Fragment, null, script, unplacedSlots(slots, unplaced, id));
+}
+
+/**
+ * The slots an island did not place, which name its props id. Plain server HTML waits in a
+ * `<template>`. A slot that the browser rebuilds sends only what it rebuilds it from, and outside
+ * a template: React finds no boundary in there to stream Suspense content into.
+ */
+function unplacedSlots(slots: IslandSlots, names: string[], island: string): React.ReactElement {
+  const plain = names.filter((name) => !slots.trees.get(name)?.unplaced);
   return React.createElement(
     React.Fragment,
     null,
-    script,
-    React.createElement(
-      SLOT_TEMPLATE_ELEMENT,
-      { key: "slots", htmlFor: id },
-      unplaced.map(([name]) =>
-        React.createElement(
-          SLOT_ELEMENT,
-          { key: name, name, style: slotStyle },
-          slots.trees.get(name)?.element,
+    plain.length === 0
+      ? null
+      : React.createElement(
+          SLOT_TEMPLATE_ELEMENT,
+          { htmlFor: island },
+          plain.map((name) =>
+            React.createElement(
+              SLOT_ELEMENT,
+              { key: name, name, style: slotStyle },
+              slots.trees.get(name)?.element,
+            ),
+          ),
         ),
-      ),
-    ),
+    names.map((name) => {
+      const content = slots.trees.get(name)?.unplaced;
+      return content
+        ? React.createElement(SLOT_ELEMENT, { key: name, name, for: island, hidden: true }, content)
+        : null;
+    }),
   );
 }
 

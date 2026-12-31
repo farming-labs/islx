@@ -1425,6 +1425,180 @@ describe("islands in a page that streams after it loaded (a navigation)", () => 
   });
 });
 
+describe("islands whose server output streams after them", () => {
+  // A page that is still loading: the first part of its HTML, and what puts the rest in place.
+  async function stream(page: (content: ReactNode) => ReactNode, fails = false) {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    async function Slow() {
+      await gate;
+      if (fails) throw new Error("the database is down");
+      return h(
+        "p",
+        null,
+        "late ",
+        h(CounterIsland, { start: 0, label: "late" }),
+        h(RowsIsland, {
+          rows: Array.from({ length: 80 }, (_, row) => ({ row, name: `row ${row}` })),
+        }),
+      );
+    }
+    const content = h(Suspense, { fallback: h("i", null, "loading") }, h(Slow as () => ReactNode));
+    const response = await renderToStream(page(content), { onError: () => {} });
+    const reader = response.getReader();
+    const decoder = new TextDecoder();
+    // What the server writes before it waits.
+    let first = "";
+    let next = reader.read();
+    const idle = () => new Promise<null>((resolve) => setTimeout(resolve, 20, null));
+    for (let chunk = await next; chunk; chunk = (await Promise.race([next, idle()]))!) {
+      first += decoder.decode(chunk.value);
+      next = reader.read();
+    }
+    expect(first).toContain("<!--$?-->");
+    const readyState = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+    return {
+      first,
+      /** Adds the rest, as the parser does, and runs React's reveal, which jsdom does not. */
+      async finish() {
+        open();
+        let rest = "";
+        for (let chunk = await next; !chunk.done; chunk = await reader.read()) {
+          rest += decoder.decode(chunk.value);
+        }
+        await act(async () => {
+          document.body.insertAdjacentHTML("beforeend", rest);
+          for (const staged of document.querySelectorAll("div[hidden][id^='S:']")) {
+            const template = document.getElementById(staged.id.replace("S:", "B:"))!;
+            const start = template.previousSibling as Comment & { _reactRetry?(): void };
+            const end = template.parentNode!;
+            let node: ChildNode | null = template;
+            while (node && !(node.nodeType === 8 && (node as Comment).data === "/$")) {
+              const next: ChildNode | null = node.nextSibling;
+              node.remove();
+              node = next;
+            }
+            while (staged.firstChild) end.insertBefore(staged.firstChild, node);
+            staged.remove();
+            start.data = "$";
+            start._reactRetry?.();
+          }
+          // Not dispatching DOMContentLoaded: runtimes of earlier tests listen on this document too.
+          readyState.mockReturnValue("complete");
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+      },
+    };
+  }
+  const click = (selector: string) =>
+    act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+
+  function Drawer({ children }: { children?: ReactNode }) {
+    const [open, setOpen] = useState(false);
+    return h(
+      "section",
+      null,
+      h("button", { "data-drawer": "", onClick: () => setOpen(!open) }, "drawer"),
+      open ? children : null,
+    );
+  }
+  modules["/src/drawer.tsx"] = { Drawer };
+  // Its rows are large enough to come in a script of their own (`f/value`).
+  function Rows({ rows }: { rows: Array<{ row: number; name: string }> }) {
+    return h("output", null, rows.at(-1)!.name);
+  }
+  modules["/src/rows.tsx"] = { Rows };
+  const RowsIsland = createIsland(Rows, "/src/rows.tsx", "Rows");
+  const DrawerIsland = createIsland(Drawer, "/src/drawer.tsx", "Drawer");
+
+  it("hydrate before it arrives, and rebuild it when it does", async () => {
+    const errors = spyErrors();
+    const rows = Array.from({ length: 80 }, (_, row) => ({ row, name: `first ${row}` }));
+    const page = await stream((content) =>
+      h(PanelIsland, { title: "first" }, h("div", null, h(RowsIsland, { rows }), content)),
+    );
+    const islands = await mount(page.first);
+    expect(islands.rootCount()).toBe(1);
+    expect(document.querySelector("i")!.textContent).toBe("loading");
+    await page.finish();
+    const counter = document.querySelector("[data-counter=late]")!;
+    await click("[data-counter=late]");
+    expect(counter.textContent).toBe("late 1");
+    expect(counter.isConnected).toBe(true);
+    const outputs = [...document.querySelectorAll("output")].map((output) => output.textContent);
+    expect(outputs).toEqual(["first 79", "row 79"]);
+    expect(errors()).toEqual([]);
+  });
+
+  it.each(["before", "after"])(
+    "show it in an island that was closed on the server, opened %s it arrives",
+    async (moment) => {
+      const errors = spyErrors();
+      const page = await stream((content) => h(DrawerIsland, null, content));
+      await mount(page.first);
+      expect(document.querySelector("i")).toBeNull();
+      if (moment === "before") {
+        await click("[data-drawer]");
+        expect(document.querySelector("i")!.textContent).toBe("loading");
+      }
+      await page.finish();
+      if (moment === "after") {
+        await click("[data-drawer]");
+        expect(document.querySelector("i")).toBeNull();
+      }
+      await vi.waitFor(async () => {
+        await act(async () => {});
+        expect(document.querySelector("[data-counter=late]")).not.toBeNull();
+      });
+      await click("[data-counter=late]");
+      expect(document.querySelector("[data-counter=late]")!.textContent).toBe("late 1");
+      expect(errors()).toEqual([]);
+    },
+  );
+
+  it("show it in a closed component inside an island's children", async () => {
+    const errors = spyErrors();
+    const page = await stream((content) =>
+      h(PanelIsland, { title: "outer" }, h(DrawerIsland, null, content)),
+    );
+    const islands = await mount(page.first);
+    expect(islands.rootCount()).toBe(1);
+    await page.finish();
+    await click("[data-drawer]");
+    await click("[data-counter=late]");
+    expect(document.querySelector("[data-counter=late]")!.textContent).toBe("late 1");
+    expect(errors()).toEqual([]);
+  });
+
+  it("give the error to the component around it when it fails on the server", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("reportError", () => {});
+    const page = await stream((content) => h(DrawerIsland, null, content), true);
+    const report = vi.fn();
+    const islands = await mount(page.first, { report });
+    await page.finish();
+    // Nothing shows it yet: the island works.
+    expect(islands.rootCount()).toBe(1);
+    expect(report).not.toHaveBeenCalled();
+    await click("[data-drawer]");
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(1));
+    expect(String(report.mock.calls[0]![1])).toContain("A server component failed");
+  });
+
+  it("stay server HTML after a failure, instead of hydrating with each node that streams", async () => {
+    const page = await stream((content) => h(PanelIsland, { title: "broken" }, content));
+    const report = vi.fn();
+    const load = vi.fn(async () => ({}));
+    await mount(page.first, { report, load });
+    expect(report).toHaveBeenCalledTimes(1);
+    await page.finish();
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+    // The content that arrived since stays on the page.
+    expect(document.querySelector("p")!.textContent).toContain("late");
+  });
+});
+
 describe("actions in islands", () => {
   it("arrive as functions that call the server with their sealed values", async () => {
     const hoisted = vi.fn(async ([team]: [string], name: string) => `${team}:${name}`);
