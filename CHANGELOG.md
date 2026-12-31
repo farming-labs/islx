@@ -20,6 +20,15 @@
   Children it does not show went into a `<template>`, where React cannot put streamed content. Those
   that the browser rebuilds now come as `<f-slot name for hidden>`, without their HTML.
 - An island that fails while the page streams stays server HTML, with the content that arrives later.
+- Table rows and SVG shapes that stream count as streamed content. React sends them in a hidden
+  `<table>` or `<svg>`, and only a hidden `<div>` was looked for, so their islands could start early.
+- Server output in an island keeps its parent element. `<f-slot>` stood between a client component's
+  `<table>` and its rows, where the HTML parser moves it out: the table was empty and the island
+  failed. Options, SVG shapes and `ul > li` selectors broke the same way. Output that the browser
+  rebuilds now renders with nothing around it, and its payload follows the island. Plain rows, list
+  items, options and shapes are rebuilt too.
+- A client component that clones such output (`asChild`) gives its props to the element itself, as it
+  did for plain HTML.
 
 ## 0.0.32
 

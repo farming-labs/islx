@@ -28,7 +28,13 @@ import {
 import { createServerReference } from "../client/actions";
 import { hasPendingContent, whenStreamed } from "../client/streamed-script";
 import { getValueStore, type ValueStore } from "../client/value-store";
-import { getClientReference, getHostElement, getIslandServerHook, isolateIslands } from "./island";
+import {
+  getClientReference,
+  getHostElement,
+  getIslandServerHook,
+  isolateIslands,
+  mergeSlotHostProps,
+} from "./island";
 import { treeListeners, type TreeUpdateListener } from "./tree-updates";
 
 const MEMO_TYPE = Symbol.for("react.memo");
@@ -1532,17 +1538,24 @@ interface PreparedTree {
 const serverComponentFailed = () =>
   new Error("A server component failed. The server log has its error.");
 
-/** Reads a tree's payload, chunks and server HTML from `root` and loads its client modules. */
+/**
+ * Reads a tree's payload, chunks and server HTML and loads its client modules. The first of `roots`
+ * holds the tree's HTML, if the server rendered it; the others hold only what belongs to it.
+ */
 async function prepareTree(
-  root: ParentNode,
+  roots: ParentNode[],
   scope: string | undefined,
   options: ServerTreeElementOptions,
 ): Promise<PreparedTree | null> {
+  const queryAll = <T extends Element>(selector: string): T[] =>
+    roots.flatMap((root) => Array.from(root.querySelectorAll<T>(selector)));
+  // React hydrates what the server rendered: a part that waits outside is no element of it.
+  const isRendered = (element: Element): boolean => roots[0]!.contains(element);
   const values = options.values ?? getValueStore();
   // A page's tree is unnamed; a layout's carries its scope.
-  const script = Array.from(
-    root.querySelectorAll<HTMLScriptElement>(`script[type="${TREE_SCRIPT_TYPE}"]`),
-  ).find((candidate) => (candidate.getAttribute("name") ?? undefined) === scope);
+  const script = Array.from(queryAll<HTMLScriptElement>(`script[type="${TREE_SCRIPT_TYPE}"]`)).find(
+    (candidate) => (candidate.getAttribute("name") ?? undefined) === scope,
+  );
   if (!script) return null;
   const json = script.textContent ?? "";
   // A payload that names values reads them from the page (or this navigation's HTML) and from
@@ -1552,7 +1565,7 @@ async function prepareTree(
     const parsed = JSON.parse(text);
     if (!text.includes(`"${TAG}":"${REFERENCE_TAG}"`)) return parsed;
     if (!ingested) {
-      values.ingest(root);
+      for (const root of roots) values.ingest(root);
       ingested = true;
     }
     return values.resolve(parsed);
@@ -1591,7 +1604,7 @@ async function prepareTree(
   // Static elements' HTML, from the page and from the templates of client components that did not
   // render them. From another document (a navigation's), the parsed element itself: the browser
   // clones its children instead of parsing its HTML again.
-  const detached = (root.ownerDocument ?? root) !== document;
+  const detached = (roots[0]!.ownerDocument ?? roots[0]) !== document;
   const staticHtml = new Map<number, string | Element>();
   const readStatic = (parent: ParentNode) => {
     for (const element of parent.querySelectorAll(`[${STATIC_HTML_ATTRIBUTE}]`)) {
@@ -1615,17 +1628,15 @@ async function prepareTree(
     );
   };
 
-  /** Reads what `root` holds and was not read yet. Returns the chunks among it. */
+  /** Reads what `roots` hold and was not read yet. Returns the chunks among it. */
   const read = (): TreeValue[] => {
     const trees: TreeValue[] = [];
     // The values that late content names came with it.
     ingested = false;
-    for (const element of root.querySelectorAll<HTMLScriptElement>(
-      `script[type="${CHUNK_SCRIPT_TYPE}"]`,
-    )) {
+    for (const element of queryAll<HTMLScriptElement>(`script[type="${CHUNK_SCRIPT_TYPE}"]`)) {
       const id = partId(element.getAttribute("name"));
       if (id === null || chunks.has(id)) continue;
-      if (element.hasAttribute(LATE_CHUNK_ATTRIBUTE)) lateChunks.add(id);
+      if (element.hasAttribute(LATE_CHUNK_ATTRIBUTE) && isRendered(element)) lateChunks.add(id);
       const chunkJson = element.textContent ?? "";
       const { t: chunkTree, e: failed } = parsePayload(chunkJson) as { t?: TreeValue; e?: number };
       const tree = chunkTree ?? null;
@@ -1637,14 +1648,14 @@ async function prepareTree(
         values: readTreeValueScripts(element),
       });
     }
-    readParts(root.querySelectorAll(`${SERVER_HTML_TAG}[${SERVER_HTML_ATTRIBUTE}]`));
-    readStatic(root);
-    for (const template of root.querySelectorAll<HTMLTemplateElement>(HTML_TEMPLATE_ELEMENT)) {
+    readParts(queryAll(`${SERVER_HTML_TAG}[${SERVER_HTML_ATTRIBUTE}]`));
+    for (const root of roots) readStatic(root);
+    for (const template of queryAll<HTMLTemplateElement>(HTML_TEMPLATE_ELEMENT)) {
       const late = partId(template.getAttribute(LATE_CHUNK_ATTRIBUTE));
-      if (late !== null) lateChunks.add(late);
+      if (late !== null && isRendered(template)) lateChunks.add(late);
       const id = partId(template.getAttribute(SERVER_HTML_ATTRIBUTE));
       if (id !== null && !templates.has(id)) {
-        templates.set(id, template.innerHTML);
+        if (isRendered(template)) templates.set(id, template.innerHTML);
         readParts(template.content.children);
         readStatic(template.content);
       }
@@ -1654,7 +1665,7 @@ async function prepareTree(
     return trees;
   };
   // An island hydrates while the page still streams Suspense content inside it.
-  const streams = hasPendingContent(root);
+  const streams = roots.some(hasPendingContent);
   await loadComponents([payload.t, ...read()]);
 
   const arrivals = new Map<number, Promise<void>>();
@@ -1663,7 +1674,8 @@ async function prepareTree(
     let arrival = arrivals.get(id);
     if (!arrival) {
       const selector = `script[type="${CHUNK_SCRIPT_TYPE}"][name="${scopedName(scope, id)}"]`;
-      arrival = whenStreamed(root, () => root.querySelector(selector) !== null).then(async () => {
+      const arrived = () => queryAll(selector).length > 0;
+      arrival = whenStreamed(roots[0]!, arrived).then(async () => {
         await loadComponents(read());
         if (!chunks.has(id)) throw serverComponentFailed();
       });
@@ -1838,7 +1850,7 @@ export async function createServerTreeElement(
   options: ServerTreeElementOptions,
 ): Promise<React.ReactElement | null> {
   const root = typeof source === "string" ? parseHtml(source) : source;
-  const prepared = await prepareTree(root, undefined, options);
+  const prepared = await prepareTree([root], undefined, options);
   if (!prepared) return null;
   const tree = prepared;
   const resolver = tree.resolver();
@@ -1907,7 +1919,7 @@ export async function createServerTreeLayout(
   options: ServerTreeLayoutOptions,
 ): Promise<ServerTreeLayout | null> {
   const root = typeof source === "string" ? parseHtml(source) : source;
-  const tree = await prepareTree(root, scope, options);
+  const tree = await prepareTree([root], scope, options);
   if (!tree) return null;
   // The script the server rendered, at the same place: the `children` outlet, or after the tree.
   const script = createTreeScript(TREE_SCRIPT_TYPE, scope, tree.json, tree.values);
@@ -1941,17 +1953,37 @@ function needsRebuild(value: TreeValue): boolean {
   return Object.values(value).some(needsRebuild);
 }
 
+/**
+ * Elements that work only as children of their own parent: the HTML parser moves a table row out of
+ * an `<f-slot>`, an SVG shape does not draw in one, and `ul > li` stops matching.
+ */
+const PARENT_BOUND_TAGS = new Set(
+  (
+    "caption colgroup col thead tbody tfoot tr td th option optgroup li dt dd " +
+    "circle clipPath defs desc ellipse feBlend filter foreignObject g image line linearGradient " +
+    "marker mask path pattern polygon polyline radialGradient rect stop symbol text textPath tspan use"
+  ).split(" "),
+);
+
+/** Whether an element at the root of `value` works only as a child of its own parent. */
+function startsInParent(value: TreeValue): boolean {
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(startsInParent);
+  if (value.$ === "f") return value.c !== undefined && startsInParent(value.c);
+  return value.$ === "h" && PARENT_BOUND_TAGS.has(value.t as string);
+}
+
 /** @internal An island's element prop, resolved on the server (see `createIsland`). */
 export interface SlotTree {
   /** What renders where the island places the slot. */
-  element: React.ReactElement;
-  /** True when the browser rebuilds the slot from its payload; false for plain server HTML. */
-  rebuild: boolean;
-  /**
-   * What renders in place of `element` when the island does not place a slot that the browser
-   * rebuilds: the payload, and the parts and Suspense chunks it needs. No HTML to show.
-   */
-  unplaced?: React.ReactElement;
+  content: React.ReactNode;
+  /** For a slot that the browser rebuilds; absent for plain server HTML. */
+  rebuild?: {
+    /** What it rebuilds the slot from. */
+    payload: React.ReactElement;
+    /** The parts and Suspense chunks the payload names, when the island did not place the slot. */
+    parts: React.ReactNode;
+  };
   /** Plain server HTML that is one host element: that element, which a clone gives its props. */
   host?: SlotHost;
 }
@@ -2034,50 +2066,46 @@ export async function renderSlotTree(
     },
   };
   const rendered = createTreeValue(tree, resolver) as React.ReactNode;
-  if (!needsRebuild(tree)) {
+  if (!needsRebuild(tree) && !startsInParent(tree)) {
     const host = getSlotHost(rendered);
-    return {
-      element: React.createElement(React.Fragment, null, rendered),
-      rebuild: false,
-      ...(host ? { host } : {}),
-    };
+    return { content: rendered, ...(host ? { host } : {}) };
   }
-  const payload = encode({ v: 1, t: tree });
-  const script = createTreeScript(TREE_SCRIPT_TYPE, scope, payload.json, payload.values);
+  const { json, values } = encode({ v: 1, t: tree });
   return {
-    element: React.createElement(React.Fragment, null, rendered, script),
-    rebuild: true,
-    unplaced: React.createElement(
-      React.Fragment,
-      null,
-      script,
-      resolver.unrendered(collectParts(tree)),
-    ),
+    content: rendered,
+    rebuild: {
+      payload: createTreeScript(TREE_SCRIPT_TYPE, scope, json, values),
+      parts: resolver.unrendered(collectParts(tree)),
+    },
   };
 }
 
 /**
- * @internal Rebuilds a slot the server rendered with `renderSlotTree`, from `root` (the slot's
- * element, or the template holding it) after loading its client modules. Null when the slot has no
- * payload there.
+ * @internal Rebuilds a slot the server rendered with `renderSlotTree`, from `roots`, after loading
+ * its client modules: what the island rendered, then the element that holds the slot's payload.
+ * Null when the slot has no payload there.
  */
 export async function createSlotTree(
-  root: ParentNode,
+  roots: ParentNode[],
   scope: string,
   options: Omit<ServerTreeElementOptions, "key">,
-): Promise<React.ReactNode | null> {
-  const tree = await prepareTree(root, scope, options);
+): Promise<{ content: React.ReactNode } | null> {
+  const tree = await prepareTree(roots, scope, options);
   if (!tree) return null;
   const resolver = tree.resolver();
-  const script = createTreeScript(TREE_SCRIPT_TYPE, scope, tree.json, tree.values);
-  const build = () =>
-    React.createElement(
-      React.Fragment,
-      null,
-      createTreeValue(tree.payload, resolver) as React.ReactNode,
-      script,
-    );
+  const build = () => createTreeValue(tree.payload, resolver) as React.ReactNode;
   // Validate the whole tree now, so a missing chunk or module fails before hydration starts.
   build();
-  return build();
+  return { content: build() };
+}
+
+/** @internal A slot's content after a client component cloned the slot with `given`. */
+export function withSlotProps(
+  content: React.ReactNode,
+  given: Record<string, unknown>,
+): React.ReactNode {
+  if (Object.keys(given).length === 0 || !React.isValidElement<Record<string, unknown>>(content)) {
+    return content;
+  }
+  return React.cloneElement(content, mergeSlotHostProps(content.props, given));
 }

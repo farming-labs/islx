@@ -1425,6 +1425,130 @@ describe("islands in a page that streams after it loaded (a navigation)", () => 
   });
 });
 
+describe("server output that needs its parent element", () => {
+  function Table({ children }: { children?: ReactNode }) {
+    const [sorted, setSorted] = useState(false);
+    return h(
+      "div",
+      null,
+      h("button", { "data-sort": "", onClick: () => setSorted(!sorted) }, sorted ? "a-z" : "sort"),
+      h("table", null, children),
+    );
+  }
+  const Body = ({ children }: { children?: ReactNode }) => h("tbody", null, children);
+  const Row = ({ children, ...props }: { children?: ReactNode }) => h("tr", props, children);
+  const List = ({ children }: { children?: ReactNode }) => h("ul", null, children);
+  const Select = ({ children }: { children?: ReactNode }) => h("select", null, children);
+  const Chart = ({ children }: { children?: ReactNode }) => h("svg", null, children);
+  modules["/src/parents.tsx"] = { Table, Body, Row, List, Select, Chart };
+  const island = <P extends object>(Component: (props: P) => ReactNode, name: string) =>
+    createIsland(Component, "/src/parents.tsx", name);
+  const cell = h("td", null, "cell");
+
+  it.each([
+    [
+      "rows of client components",
+      h(
+        island(Table, "Table"),
+        null,
+        h(island(Body, "Body"), null, h(island(Row, "Row"), null, cell), h("tr", null, cell)),
+      ),
+      "table > tbody > tr > td",
+      2,
+    ],
+    [
+      "plain rows",
+      h(island(Table, "Table"), null, h("tbody", null, h("tr", null, cell))),
+      "table > tbody > tr > td",
+      1,
+    ],
+    [
+      "list items",
+      h(island(List, "List"), null, h("li", null, "one"), h("li", null, "two")),
+      "ul > li",
+      2,
+    ],
+    [
+      "options",
+      h(island(Select, "Select"), null, h("option", null, "one"), h("option", null, "two")),
+      "select > option",
+      2,
+    ],
+    ["shapes", h(island(Chart, "Chart"), null, h("circle", { r: 4 })), "svg > circle", 1],
+  ] as const)(
+    "keeps %s where the client component put them",
+    async (_, element, selector, count) => {
+      const errors = spyErrors();
+      const markup = await html(element);
+      const islands = await mount(markup);
+      expect(islands.rootCount()).toBe(1);
+      expect(document.querySelectorAll(selector)).toHaveLength(count);
+      expect(errors()).toEqual([]);
+      const sort = document.querySelector<HTMLButtonElement>("[data-sort]");
+      if (sort) {
+        await act(async () => sort.click());
+        expect(sort.textContent).toBe("a-z");
+        expect(document.querySelectorAll(selector)).toHaveLength(count);
+      }
+    },
+  );
+
+  it("comes from the page of a refresh, not from the page it replaces", async () => {
+    const errors = spyErrors();
+    const TableIsland = island(Table, "Table");
+    const page = (name: string) =>
+      html(
+        h(
+          "div",
+          { id: "page" },
+          h(TableIsland, null, h("tbody", null, h("tr", null, h("td", null, name)))),
+        ),
+      );
+    const islands = await mount(await page("old"));
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-sort]")!.click());
+    // Made in this document, and not in it yet.
+    const next = document.createElement("div");
+    next.innerHTML = await page("new");
+    const current = document.querySelector("#page")!;
+    await act(async () => {
+      expect(islands.carryOver(current, next)).toBe(1);
+      current.replaceWith(next.firstElementChild!);
+    });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelector("table > tbody > tr > td")!.textContent).toBe("new");
+    });
+    expect(document.querySelector("[data-sort]")!.textContent).toBe("a-z");
+    expect(errors()).toEqual([]);
+  });
+
+  it("gives a clone's props to the element that the browser rebuilds", async () => {
+    function Highlight({ children }: { children: ReactElement<Record<string, unknown>> }) {
+      return h(
+        "table",
+        null,
+        h("tbody", null, cloneElement(children, { className: "on", "data-row": 1 })),
+      );
+    }
+    modules["/src/highlight.tsx"] = { Highlight };
+    const HighlightIsland = createIsland(Highlight, "/src/highlight.tsx", "Highlight");
+    const errors = spyErrors();
+    const markup = await html(
+      h(
+        HighlightIsland,
+        null,
+        h("tr", { className: "row" }, h("td", null, h(CounterIsland, { start: 0, label: "in" }))),
+      ),
+    );
+    expect(markup).toContain('<tr class="on row" data-row="1">');
+    await mount(markup);
+    expect(document.querySelector("tr")!.outerHTML).toBe(
+      '<tr class="on row" data-row="1"><td><button data-counter="in">in 0</button></td></tr>',
+    );
+    expect(errors()).toEqual([]);
+  });
+});
+
 describe("islands whose server output streams after them", () => {
   // A page that is still loading: the first part of its HTML, and what puts the rest in place.
   async function stream(page: (content: ReactNode) => ReactNode, fails = false) {
@@ -1459,8 +1583,8 @@ describe("islands whose server output streams after them", () => {
     const readyState = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
     return {
       first,
-      /** Adds the rest, as the parser does, and runs React's reveal, which jsdom does not. */
-      async finish() {
+      /** Adds the rest, as the parser does. */
+      async finish(revealed = true) {
         open();
         let rest = "";
         for (let chunk = await next; !chunk.done; chunk = await reader.read()) {
@@ -1468,7 +1592,17 @@ describe("islands whose server output streams after them", () => {
         }
         await act(async () => {
           document.body.insertAdjacentHTML("beforeend", rest);
-          for (const staged of document.querySelectorAll("div[hidden][id^='S:']")) {
+          // Not dispatching DOMContentLoaded: runtimes of earlier tests listen on this document too.
+          readyState.mockReturnValue("complete");
+        });
+        if (revealed) await this.reveal();
+      },
+      /** Does what React's script does, which jsdom does not run: puts the content in place. */
+      async reveal() {
+        await act(async () => {
+          for (const staged of document.querySelectorAll(
+            "[hidden][id^='S:'], [hidden] [id^='S:']",
+          )) {
             const template = document.getElementById(staged.id.replace("S:", "B:"))!;
             const start = template.previousSibling as Comment & { _reactRetry?(): void };
             const end = template.parentNode!;
@@ -1483,8 +1617,6 @@ describe("islands whose server output streams after them", () => {
             start.data = "$";
             start._reactRetry?.();
           }
-          // Not dispatching DOMContentLoaded: runtimes of earlier tests listen on this document too.
-          readyState.mockReturnValue("complete");
           await new Promise((resolve) => setTimeout(resolve, 20));
         });
       },
@@ -1503,6 +1635,11 @@ describe("islands whose server output streams after them", () => {
     );
   }
   modules["/src/drawer.tsx"] = { Drawer };
+  function Table({ children }: { children?: ReactNode }) {
+    return h("table", null, children);
+  }
+  modules["/src/table.tsx"] = { Table };
+  const TableIsland = createIsland(Table, "/src/table.tsx", "Table");
   // Its rows are large enough to come in a script of their own (`f/value`).
   function Rows({ rows }: { rows: Array<{ row: number; name: string }> }) {
     return h("output", null, rows.at(-1)!.name);
@@ -1583,6 +1720,40 @@ describe("islands whose server output streams after them", () => {
     await click("[data-drawer]");
     await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(1));
     expect(String(report.mock.calls[0]![1])).toContain("A server component failed");
+  });
+
+  it("hydrate rows that stream into a table", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const errors = spyErrors();
+    const page = await stream(() =>
+      h(
+        TableIsland,
+        null,
+        h(
+          "tbody",
+          null,
+          h(
+            Suspense,
+            { fallback: h("tr", null, h("td", null, "loading")) },
+            h(async () => {
+              await gate;
+              return h("tr", null, h("td", null, h(CounterIsland, { start: 0, label: "late" })));
+            }),
+          ),
+        ),
+      ),
+    );
+    await mount(page.first);
+    expect(document.querySelector("table > tbody > tr > td")!.textContent).toBe("loading");
+    open();
+    await page.finish(false);
+    // React has not put the rows in place yet, and the document has ended.
+    await act(async () => void document.body.append("end"));
+    await page.reveal();
+    await click("table > tbody > tr [data-counter=late]");
+    expect(document.querySelector("[data-counter=late]")!.textContent).toBe("late 1");
+    expect(errors()).toEqual([]);
   });
 
   it("stay server HTML after a failure, instead of hydrating with each node that streams", async () => {

@@ -21,7 +21,10 @@ import {
   HYDRATED_ATTRIBUTE,
   FORM_STATE_SCRIPT_TYPE,
   ISLAND_ELEMENT,
+  PROMISE_TAG,
   PROPS_SCRIPT_TYPE,
+  SLOT_TAG,
+  STREAM_TAG,
   TAG,
 } from "../protocol/wire";
 import { getContexts } from "./contexts";
@@ -263,6 +266,9 @@ export function createHydrationRuntime(options: HydrationOptions) {
     return { text, parsed: parsed as Record<string, unknown> };
   }
 
+  /** Whether props name a slot, or a promise or stream, whose values can. */
+  const mayHoldSlots = (text: string) =>
+    [SLOT_TAG, PROMISE_TAG, STREAM_TAG].some((tag) => text.includes(`"${TAG}":"${tag}"`));
   /** Whether props need the reviver: without a tag anywhere they are plain JSON. */
   const isTagged = (text: string) => text.includes(`"${TAG}"`);
 
@@ -519,6 +525,8 @@ export function createHydrationRuntime(options: HydrationOptions) {
       try {
         const { text, parsed } = parseProps(container, id);
         const props = carriedProps(container, text, parsed, previous);
+        // Found before the island leaves the page it came in: its new props may wait for a promise.
+        if (mayHoldSlots(text)) captureSlots(container);
         if (!(props instanceof Promise)) {
           record.carry = undefined;
           show(props);
@@ -527,9 +535,7 @@ export function createHydrationRuntime(options: HydrationOptions) {
           continue;
         }
         // The reviver loads, or server trees in the props rebuild (their client modules load): the
-        // live island keeps its place now and takes its new props once they are ready. Its slots
-        // are found before it leaves the page it came in.
-        captureSlots(container);
+        // live island keeps its place now and takes its new props once they are ready.
         const turn = Symbol("carry");
         record.carry = turn;
         container.replaceWith(previous);
