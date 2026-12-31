@@ -491,6 +491,125 @@ describe("server tree pages", () => {
     expect(container.querySelector("#island")!.textContent).toBe("1");
   });
 
+  // A hook makes it server HTML, like a component of a library that reads a context.
+  function Skeleton() {
+    return <i data-skeleton={useId()}>skeleton</i>;
+  }
+  const LONG_TEXT = "Long enough to travel as the HTML of its element. ".repeat(3);
+  async function Late({ children }: { children: ReactNode }) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    return <em>{children}</em>;
+  }
+  const textOf = (element: Element) => {
+    const copy = element.cloneNode(true) as Element;
+    for (const script of copy.querySelectorAll("script")) script.remove();
+    return copy.textContent;
+  };
+
+  it("hydrates when a client component renders Suspense content only later", async () => {
+    async function Page() {
+      return (
+        <>
+          <Disclosure icon="icon">
+            <React.Suspense fallback={<Skeleton />}>
+              <Late>first </Late>
+              <Skeleton />
+              <p>
+                <b>{LONG_TEXT}</b>
+              </p>
+              <React.Suspense fallback="loading">
+                <Late> second</Late>
+              </React.Suspense>
+            </React.Suspense>
+          </Disclosure>
+          <PageButton label="tree" />
+        </>
+      );
+    }
+    const { container, errors } = await hydratePage(await renderPage(<Page />));
+    expect(errors).toEqual([]);
+    // The rest of the page works, and nothing of the content shows before the component opens.
+    await click(container, "#header");
+    expect(container.querySelector("#page")!.textContent).toBe("tree:open");
+    expect(container.querySelector("em")).toBeNull();
+
+    await click(container, ".disclosure");
+    expect(textOf(container.querySelector("em")!.parentElement!)).toBe(
+      `iconfirst skeleton${LONG_TEXT} second`,
+    );
+  });
+
+  it("hydrates when Suspense content that a client component does not render fails", async () => {
+    async function Broken(): Promise<never> {
+      throw new Error("broken");
+    }
+    async function Page() {
+      return (
+        <>
+          <Disclosure icon="icon">
+            <React.Suspense fallback="loading">
+              <Broken />
+            </React.Suspense>
+          </Disclosure>
+          <PageButton label="tree" />
+        </>
+      );
+    }
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const html = await renderPage(<Page />);
+    expect(log.mock.calls).toEqual([[new Error("broken")]]);
+    log.mockRestore();
+    // What failed on the server stays there.
+    expect(html).not.toContain("broken");
+    const { container, errors } = await hydratePage(html);
+    expect(errors).toEqual([]);
+    await click(container, "#header");
+    expect(container.querySelector("#page")!.textContent).toBe("tree:open");
+  });
+
+  it("hydrates when Suspense content is ready and its fallback never rendered", async () => {
+    const fallback = (
+      <div>
+        <Skeleton />
+        <p>
+          <b>{LONG_TEXT}</b>
+        </p>
+      </div>
+    );
+    async function Page() {
+      return (
+        <>
+          <React.Suspense fallback={fallback}>
+            <p id="ready">ready</p>
+          </React.Suspense>
+          <PageButton label="tree" />
+        </>
+      );
+    }
+    const html = await renderPage(<Page />);
+    expect(html).not.toContain("<i data-skeleton");
+    const { container, errors } = await hydratePage(html);
+    expect(errors).toEqual([]);
+    await click(container, "#header");
+    expect(container.querySelector("#page")!.textContent).toBe("tree:open");
+    expect(container.querySelector("#ready")!.textContent).toBe("ready");
+  });
+
+  it("writes a promise in Suspense content once", async () => {
+    const later = (element: React.ReactElement) =>
+      new Promise<React.ReactElement>((resolve) => setTimeout(() => resolve(element), 1));
+    const html = await renderPage(
+      <React.Suspense fallback="loading">
+        <div>
+          {later(<b>first</b>)}
+          <i>second</i>
+        </div>
+      </React.Suspense>,
+    );
+    const page = html.replace(/<script.*?<\/script>/g, "").replace(/<!--.*?-->/g, "");
+    expect(page).toContain('<div id="page-root"><div><b>first</b><i>second</i></div></div>');
+  });
+
   it("refuses a client component whose props cannot be sent, as React Server Components do", async () => {
     async function Page() {
       return (
