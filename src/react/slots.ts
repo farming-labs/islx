@@ -3,7 +3,7 @@ import { SLOT_ELEMENT, SLOT_TEMPLATE_ELEMENT } from "../protocol/wire";
 // The slots of an island carried over a refresh, found before it left the page it came in.
 const capturedSlots = new WeakMap<Element, Map<string, Element>>();
 
-/** Each slot `container` holds or names in its template, by name: the first one wins. */
+/** Each slot `container` holds, or that names it from outside, by name: the first one wins. */
 function slotsOf(container: Element, name?: string): Map<string, Element> {
   const found = new Map<string, Element>();
   const add = (slot: Element) => {
@@ -21,12 +21,15 @@ function slotsOf(container: Element, name?: string): Map<string, Element> {
     if (template.getAttribute("for") !== id) continue;
     for (const slot of template.content.querySelectorAll(SLOT_ELEMENT)) if (add(slot)) return found;
   }
+  for (const slot of container.ownerDocument.querySelectorAll(`${SLOT_ELEMENT}[for]`)) {
+    if (slot.getAttribute("for") === id && add(slot)) return found;
+  }
   return found;
 }
 
 /**
- * A slot's server HTML: inside the island where it placed the slot, or in the template after its
- * props for a slot it had not placed.
+ * A slot's server HTML: inside the island where it placed the slot, or after its props for a slot
+ * it had not placed.
  */
 export function findSlot(container: Element, name: string): Element | null {
   const captured = capturedSlots.get(container);

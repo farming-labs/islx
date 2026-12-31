@@ -26,6 +26,7 @@ import {
   VALUE_SCRIPT_TYPE,
 } from "../protocol/wire";
 import { createServerReference } from "../client/actions";
+import { hasPendingContent, whenStreamed } from "../client/streamed-script";
 import { getValueStore, type ValueStore } from "../client/value-store";
 import { getClientReference, getHostElement, getIslandServerHook, isolateIslands } from "./island";
 import { treeListeners, type TreeUpdateListener } from "./tree-updates";
@@ -1205,6 +1206,10 @@ function createServerChunks(
   };
 }
 
+/** What a late chunk's boundary shows until the chunk arrives: its name, and nothing to see. */
+const lateMarker = (scope: string | undefined, id: number) =>
+  React.createElement(HTML_TEMPLATE_ELEMENT, { [LATE_CHUNK_ATTRIBUTE]: scopedName(scope, id) });
+
 /** Notes that the server renders a Suspense boundary. */
 function RenderedBoundary({
   id,
@@ -1278,7 +1283,7 @@ function createUnrenderedParts(
       chunks.map((id) =>
         React.createElement(
           React.Suspense,
-          { key: id, fallback: null },
+          { key: id, fallback: lateMarker(scope, id) },
           React.createElement(getChunkComponent(), { chunk: lateChunk(id) }),
         ),
       ),
@@ -1524,6 +1529,9 @@ interface PreparedTree {
   hasOutlet: boolean;
 }
 
+const serverComponentFailed = () =>
+  new Error("A server component failed. The server log has its error.");
+
 /** Reads a tree's payload, chunks and server HTML from `root` and loads its client modules. */
 async function prepareTree(
   root: ParentNode,
@@ -1570,53 +1578,16 @@ async function prepareTree(
   }
   const chunks = new Map<number, ReadChunk>();
   const lateChunks = new Set<number>();
-  for (const element of root.querySelectorAll<HTMLScriptElement>(
-    `script[type="${CHUNK_SCRIPT_TYPE}"]`,
-  )) {
-    const id = partId(element.getAttribute("name"));
-    if (id === null) continue;
-    if (element.hasAttribute(LATE_CHUNK_ATTRIBUTE)) lateChunks.add(id);
-    const chunkJson = element.textContent ?? "";
-    const { t: chunkTree, e: failed } = parsePayload(chunkJson) as { t?: TreeValue; e?: number };
-    chunks.set(id, {
-      tree: chunkTree ?? null,
-      failed: Boolean(failed),
-      json: chunkJson,
-      values: readTreeValueScripts(element),
-    });
-  }
-
-  const references = new Set<string>();
-  collectReferences(payload.t, references);
-  for (const chunk of chunks.values()) collectReferences(chunk.tree, references);
-  const components = new Map<string, React.ComponentType<any>>();
-  await Promise.all(
-    Array.from(references, async (key) => {
-      const separator = key.lastIndexOf("#");
-      const src = key.slice(0, separator);
-      components.set(key, exportOf(await options.load(src), src, key.slice(separator + 1)));
-    }),
-  );
-
   const serverHtml = new Map<number, string>();
   const readParts = (parts: Iterable<Element>) => {
     for (const container of parts) {
       if (container.localName !== SERVER_HTML_TAG) continue;
       const id = partId(container.getAttribute(SERVER_HTML_ATTRIBUTE));
-      if (id !== null) serverHtml.set(id, container.innerHTML);
+      if (id !== null && !serverHtml.has(id)) serverHtml.set(id, container.innerHTML);
     }
   };
-  readParts(root.querySelectorAll(`${SERVER_HTML_TAG}[${SERVER_HTML_ATTRIBUTE}]`));
   // The parts client components did not render, by the first part's number.
   const templates = new Map<number, string>();
-  for (const template of root.querySelectorAll<HTMLTemplateElement>(
-    `${HTML_TEMPLATE_ELEMENT}[${SERVER_HTML_ATTRIBUTE}]`,
-  )) {
-    const id = partId(template.getAttribute(SERVER_HTML_ATTRIBUTE));
-    if (id === null) continue;
-    templates.set(id, template.innerHTML);
-    readParts(template.content.children);
-  }
   // Static elements' HTML, from the page and from the templates of client components that did not
   // render them. From another document (a navigation's), the parsed element itself: the browser
   // clones its children instead of parsing its HTML again.
@@ -1630,18 +1601,85 @@ async function prepareTree(
       }
     }
   };
-  readStatic(root);
-  for (const template of root.querySelectorAll<HTMLTemplateElement>(
-    `${HTML_TEMPLATE_ELEMENT}[${SERVER_HTML_ATTRIBUTE}]`,
-  )) {
-    if (partId(template.getAttribute(SERVER_HTML_ATTRIBUTE)) !== null) readStatic(template.content);
-  }
-  // A `partial` navigation sends its static elements in a template of their own.
-  for (const template of root.querySelectorAll<HTMLTemplateElement>(
-    `${HTML_TEMPLATE_ELEMENT}[${STATIC_HTML_ATTRIBUTE}]`,
-  )) {
-    readStatic(template.content);
-  }
+  const components = new Map<string, React.ComponentType<any>>();
+  const loadComponents = async (trees: Iterable<TreeValue>): Promise<void> => {
+    const references = new Set<string>();
+    for (const tree of trees) collectReferences(tree, references);
+    await Promise.all(
+      Array.from(references, async (key) => {
+        if (components.has(key)) return;
+        const separator = key.lastIndexOf("#");
+        const src = key.slice(0, separator);
+        components.set(key, exportOf(await options.load(src), src, key.slice(separator + 1)));
+      }),
+    );
+  };
+
+  /** Reads what `root` holds and was not read yet. Returns the chunks among it. */
+  const read = (): TreeValue[] => {
+    const trees: TreeValue[] = [];
+    // The values that late content names came with it.
+    ingested = false;
+    for (const element of root.querySelectorAll<HTMLScriptElement>(
+      `script[type="${CHUNK_SCRIPT_TYPE}"]`,
+    )) {
+      const id = partId(element.getAttribute("name"));
+      if (id === null || chunks.has(id)) continue;
+      if (element.hasAttribute(LATE_CHUNK_ATTRIBUTE)) lateChunks.add(id);
+      const chunkJson = element.textContent ?? "";
+      const { t: chunkTree, e: failed } = parsePayload(chunkJson) as { t?: TreeValue; e?: number };
+      const tree = chunkTree ?? null;
+      trees.push(tree);
+      chunks.set(id, {
+        tree,
+        failed: Boolean(failed),
+        json: chunkJson,
+        values: readTreeValueScripts(element),
+      });
+    }
+    readParts(root.querySelectorAll(`${SERVER_HTML_TAG}[${SERVER_HTML_ATTRIBUTE}]`));
+    readStatic(root);
+    for (const template of root.querySelectorAll<HTMLTemplateElement>(HTML_TEMPLATE_ELEMENT)) {
+      const late = partId(template.getAttribute(LATE_CHUNK_ATTRIBUTE));
+      if (late !== null) lateChunks.add(late);
+      const id = partId(template.getAttribute(SERVER_HTML_ATTRIBUTE));
+      if (id !== null && !templates.has(id)) {
+        templates.set(id, template.innerHTML);
+        readParts(template.content.children);
+        readStatic(template.content);
+      }
+      // A `partial` navigation sends its static elements in a template of their own.
+      if (template.hasAttribute(STATIC_HTML_ATTRIBUTE)) readStatic(template.content);
+    }
+    return trees;
+  };
+  // An island hydrates while the page still streams Suspense content inside it.
+  const streams = hasPendingContent(root);
+  await loadComponents([payload.t, ...read()]);
+
+  const arrivals = new Map<number, Promise<void>>();
+  /** Waits for a chunk that the page streams after its tree. */
+  const arrive = (id: number): Promise<void> => {
+    let arrival = arrivals.get(id);
+    if (!arrival) {
+      const selector = `script[type="${CHUNK_SCRIPT_TYPE}"][name="${scopedName(scope, id)}"]`;
+      arrival = whenStreamed(root, () => root.querySelector(selector) !== null).then(async () => {
+        await loadComponents(read());
+        if (!chunks.has(id)) throw serverComponentFailed();
+      });
+      arrivals.set(id, arrival);
+    }
+    return arrival;
+  };
+  /**
+   * What `render` makes of a chunk once it arrives. React hydrates its HTML then, and a component
+   * that shows it later does so at once.
+   */
+  const streamedChunk = (
+    id: number,
+    render: () => React.ReactNode,
+  ): SettledPromise<React.ReactNode> =>
+    followPromise(arrive(id).then(render) as SettledPromise<React.ReactNode>);
 
   const chunkScript = (id: number, attributes?: Record<string, string>) => {
     const { json, values } = chunks.get(id)!;
@@ -1651,6 +1689,20 @@ async function prepareTree(
     outlets?: Record<string, React.ReactNode>,
     outletScript?: React.ReactElement,
   ): TreeResolver => {
+    const renderChunk = (id: number): React.ReactNode =>
+      React.createElement(
+        React.Fragment,
+        null,
+        createTreeValue(chunks.get(id)!.tree, treeResolver) as React.ReactNode,
+        chunkScript(id),
+      );
+    const renderLateChunk = (id: number): React.ReactNode =>
+      React.createElement(
+        React.Fragment,
+        null,
+        chunkScript(id, { [LATE_CHUNK_ATTRIBUTE]: "" }),
+        treeResolver.unrendered(collectParts(chunks.get(id)!.tree)),
+      );
     const treeResolver: TreeResolver = {
       component(reference, exportName) {
         const Component = components.get(`${reference}#${exportName}`);
@@ -1660,20 +1712,15 @@ async function prepareTree(
       },
       chunk(id) {
         const chunk = chunks.get(id);
-        if (!chunk) throw new Error(`server tree chunk ${id} was not found`);
-        if (chunk.failed) {
-          return followPromise(
-            Promise.reject(new Error("A server component failed. The server log has its error.")),
-          );
+        if (!chunk) {
+          if (!streams) throw new Error(`server tree chunk ${id} was not found`);
+          return streamedChunk(id, () => {
+            if (chunks.get(id)!.failed) throw serverComponentFailed();
+            return renderChunk(id);
+          });
         }
-        return fulfilledPromise<React.ReactNode>(
-          React.createElement(
-            React.Fragment,
-            null,
-            createTreeValue(chunk.tree, treeResolver) as React.ReactNode,
-            chunkScript(id),
-          ),
-        );
+        if (chunk.failed) return followPromise(Promise.reject(serverComponentFailed()));
+        return fulfilledPromise(renderChunk(id));
       },
       serverHtml(id, key) {
         const html = serverHtml.get(id);
@@ -1706,9 +1753,12 @@ async function prepareTree(
             .map((chunkId) =>
               React.createElement(
                 React.Suspense,
-                { key: chunkId, fallback: null },
-                chunkScript(chunkId, { [LATE_CHUNK_ATTRIBUTE]: "" }),
-                treeResolver.unrendered(collectParts(chunks.get(chunkId)!.tree)),
+                { key: chunkId, fallback: lateMarker(scope, chunkId) },
+                chunks.has(chunkId)
+                  ? renderLateChunk(chunkId)
+                  : React.createElement(getChunkComponent(), {
+                      chunk: streamedChunk(chunkId, () => renderLateChunk(chunkId)),
+                    }),
               ),
             ),
         );
@@ -1897,6 +1947,11 @@ export interface SlotTree {
   element: React.ReactElement;
   /** True when the browser rebuilds the slot from its payload; false for plain server HTML. */
   rebuild: boolean;
+  /**
+   * What renders in place of `element` when the island does not place a slot that the browser
+   * rebuilds: the payload, and the parts and Suspense chunks it needs. No HTML to show.
+   */
+  unplaced?: React.ReactElement;
   /** Plain server HTML that is one host element: that element, which a clone gives its props. */
   host?: SlotHost;
 }
@@ -1988,14 +2043,16 @@ export async function renderSlotTree(
     };
   }
   const payload = encode({ v: 1, t: tree });
+  const script = createTreeScript(TREE_SCRIPT_TYPE, scope, payload.json, payload.values);
   return {
-    element: React.createElement(
+    element: React.createElement(React.Fragment, null, rendered, script),
+    rebuild: true,
+    unplaced: React.createElement(
       React.Fragment,
       null,
-      rendered,
-      createTreeScript(TREE_SCRIPT_TYPE, scope, payload.json, payload.values),
+      script,
+      resolver.unrendered(collectParts(tree)),
     ),
-    rebuild: true,
   };
 }
 

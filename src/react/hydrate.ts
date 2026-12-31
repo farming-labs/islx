@@ -8,7 +8,13 @@ import { hydrateRoot, type Root } from "react-dom/client";
 import { setActionElementReviver } from "../client/element-reviver";
 import { emit } from "../client/hooks";
 import type { IslandStrategy, scheduleHydration } from "../client/schedule";
-import { hasArrived } from "../client/streamed-script";
+import {
+  hasArrived,
+  hasPendingContent,
+  isStreaming,
+  PENDING_BOUNDARY,
+  STREAM_STAGING,
+} from "../client/streamed-script";
 import type { ValueStore } from "../client/value-store";
 import {
   ID_POSITION_ATTRIBUTE,
@@ -93,19 +99,6 @@ function insideAnotherIsland(container: Element, scope: ParentNode): boolean {
 }
 
 /**
- * React streams Suspense content that resolves late into a hidden `<div id="S:n">`, then moves it
- * into place. Its islands hydrate once moved, not while staged.
- */
-const STREAM_STAGING = 'div[hidden][id^="S:"]';
-
-const PENDING_BOUNDARY = "$?";
-
-/**
- * Whether React still streams Suspense content into `container`. React waits for such a boundary
- * only while the document loads; later (a navigation that streams) it would render it again in
- * the browser, so the island hydrates once React has revealed it.
- */
-/**
  * True while the document still streams and the island's props, which the server writes after
  * it, have not arrived: the island waits for them. Hydrating now fails, and restoring its server
  * HTML is a change the stream watcher answers with another pass, which fails again.
@@ -118,14 +111,13 @@ function awaitsProps(container: Element): boolean {
   return !script || !hasArrived(script);
 }
 
+/**
+ * Whether the island waits for Suspense content that React still streams into it. React waits for
+ * such a boundary only while the document loads; later (a navigation that streams) it would render
+ * it again in the browser, so the island hydrates once React has revealed it.
+ */
 function awaitsStreamedContent(container: Element): boolean {
-  const document = container.ownerDocument;
-  if (document.readyState === "loading") return false;
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_COMMENT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if ((node as Comment).data === PENDING_BOUNDARY) return true;
-  }
-  return false;
+  return container.ownerDocument.readyState !== "loading" && hasPendingContent(container);
 }
 
 /**
@@ -147,6 +139,8 @@ export function endStreamedContent(root: ParentNode): void {
 export function createHydrationRuntime(options: HydrationOptions) {
   const roots = new Map<Element, RootRecord>();
   const pending = new Map<Element, AbortController>();
+  /** Islands that failed. They stay server HTML when the page's stream looks for islands again. */
+  const failed = new WeakSet<Element>();
   const schedule = options.schedule;
   const report =
     options.report ??
@@ -162,11 +156,15 @@ export function createHydrationRuntime(options: HydrationOptions) {
     serverHTML: string,
     error: unknown,
   ) => {
+    failed.add(container);
     report(`Could not hydrate ${exportName} (${src}). Its server HTML was restored.`, error);
     emit("islandError", { element: container, src, export: exportName, error });
     queueMicrotask(() => {
+      const record = roots.get(container);
+      // Nothing changed the HTML of an island without a root, except the content streaming into it.
+      if (!record) return;
       try {
-        roots.get(container)?.root.unmount();
+        record.root.unmount();
       } catch {
         // React may have detached a root that failed while hydrating.
       }
@@ -282,7 +280,15 @@ export function createHydrationRuntime(options: HydrationOptions) {
     `${container.getAttribute("src")}#${container.getAttribute("export") || "default"}`;
 
   /** Hydrates the islands under `scope` that are not hydrated or scheduled yet. */
-  async function hydrate(scope: ParentNode = document, signal?: AbortSignal): Promise<void> {
+  function hydrate(scope: ParentNode = document, signal?: AbortSignal): Promise<void> {
+    return hydrateIslands(scope, signal);
+  }
+
+  async function hydrateIslands(
+    scope: ParentNode,
+    signal?: AbortSignal,
+    skipped?: WeakSet<Element>,
+  ): Promise<void> {
     if (!formStateRead) {
       formStateRead = true;
       const page =
@@ -304,6 +310,7 @@ export function createHydrationRuntime(options: HydrationOptions) {
       (container) =>
         !roots.has(container) &&
         !pending.has(container) &&
+        !skipped?.has(container) &&
         !insideAnotherIsland(container, scope) &&
         !container.closest(STREAM_STAGING) &&
         !awaitsStreamedContent(container) &&
@@ -601,7 +608,7 @@ export function createHydrationRuntime(options: HydrationOptions) {
   function watchStream(document: Document): void {
     if (watching || typeof MutationObserver !== "function") return;
     // React batches reveals, so staged content can still wait once the document is parsed.
-    if (document.readyState !== "loading" && !document.querySelector(STREAM_STAGING)) return;
+    if (!isStreaming(document)) return;
     watching = true;
     const removed = new Set<Node>();
     let queued = false;
@@ -609,12 +616,14 @@ export function createHydrationRuntime(options: HydrationOptions) {
       queued = false;
       for (const node of removed) if (!node.isConnected) dispose(node);
       removed.clear();
-      if (document.readyState !== "loading" && !document.querySelector(STREAM_STAGING)) {
+      if (!isStreaming(document)) {
         observer.disconnect();
         watching = false;
         endStreamedContent(document);
       }
-      hydrate(document).catch((error) => report("Hydrating streamed islands failed.", error));
+      hydrateIslands(document, undefined, failed).catch((error) =>
+        report("Hydrating streamed islands failed.", error),
+      );
     };
     const observer = new MutationObserver((records) => {
       for (const record of records) for (const node of record.removedNodes) removed.add(node);
