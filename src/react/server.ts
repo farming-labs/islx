@@ -236,7 +236,8 @@ async function renderResultElements(element: React.ReactElement): Promise<Render
     React.createElement(
       render.Provider,
       { value: { held: null, sent: new Set<string>() } },
-      tree.element,
+      tree.content,
+      tree.rebuild?.payload,
     ),
   );
   await stream.allReady;

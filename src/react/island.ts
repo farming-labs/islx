@@ -23,7 +23,7 @@ import {
 } from "../protocol/stream";
 import { getContexts } from "./contexts";
 import { IdProbe, type IdRecord } from "./ids";
-import { renderSlotTree, type SlotTree } from "./tree";
+import { renderSlotTree, withSlotProps, type SlotTree } from "./tree";
 import {
   ID_POSITION_ATTRIBUTE,
   ISLAND_ELEMENT,
@@ -364,7 +364,10 @@ export function mergeSlotHostProps(
   return merged;
 }
 
-/** Server output in an island, where the island placed it. */
+/**
+ * Server output in an island, where the island placed it. What the browser rebuilds renders as it
+ * is, with its payload after the island; plain HTML in an `<f-slot>`, for the browser to keep.
+ */
 function Slot({
   name,
   slots,
@@ -373,10 +376,11 @@ function Slot({
   slots.placed.add(name);
   const tree = slots.trees.get(name);
   // A clone (`asChild`) gives its props to the slot's element, as on the server of RSC.
+  if (tree?.rebuild) return withSlotProps(tree.content, given);
   const content =
     tree?.host && Object.keys(given).length > 0
       ? React.cloneElement(tree.host.element, mergeSlotHostProps(tree.host.props, given))
-      : tree?.element;
+      : tree?.content;
   return React.createElement(SLOT_ELEMENT, { name, style: slotStyle }, content);
 }
 
@@ -649,7 +653,7 @@ function IslandPromise({
     ),
     // The value's server output, before its outcome: the browser reads a slot from here when the
     // island did not place it where React wrote the island.
-    slots ? unplacedSlots(slots, Array.from(slots.elements.keys()), island) : null,
+    slots ? slotData(slots, island) : null,
     React.createElement("script", {
       key: "outcome",
       type: PROMISE_SCRIPT_TYPE,
@@ -684,40 +688,40 @@ function PropsScript({
     [ID_POSITION_ATTRIBUTE]: ids.id,
     dangerouslySetInnerHTML: { __html: json },
   });
-  const unplaced = [...slots.elements.keys()].filter((name) => !slots.placed.has(name));
-  if (unplaced.length === 0) return script;
-  return React.createElement(React.Fragment, null, script, unplacedSlots(slots, unplaced, id));
+  if (slots.elements.size === 0) return script;
+  return React.createElement(React.Fragment, null, script, slotData(slots, id, slots.placed));
 }
 
 /**
- * The slots an island did not place, which name its props id. Plain server HTML waits in a
- * `<template>`. A slot that the browser rebuilds sends only what it rebuilds it from, and outside
- * a template: React finds no boundary in there to stream Suspense content into.
+ * What the browser needs of an island's slots besides what the island placed, all naming its props
+ * id. Plain HTML it did not place waits in a `<template>`. A slot that the browser rebuilds has an
+ * element of its own, with its payload, and its parts when the island did not place it. That is
+ * outside a template: React finds no boundary in there to stream Suspense content into.
  */
-function unplacedSlots(slots: IslandSlots, names: string[], island: string): React.ReactElement {
-  const plain = names.filter((name) => !slots.trees.get(name)?.unplaced);
+function slotData(slots: IslandSlots, island: string, placed?: Set<string>): React.ReactNode {
+  const plain: React.ReactElement[] = [];
+  const rebuilt: React.ReactElement[] = [];
+  for (const [name, { content, rebuild }] of slots.trees) {
+    if (rebuild) {
+      rebuilt.push(
+        React.createElement(
+          SLOT_ELEMENT,
+          { key: name, name, for: island, hidden: true },
+          rebuild.payload,
+          placed?.has(name) ? null : rebuild.parts,
+        ),
+      );
+    } else if (!placed?.has(name)) {
+      plain.push(React.createElement(SLOT_ELEMENT, { key: name, name, style: slotStyle }, content));
+    }
+  }
   return React.createElement(
     React.Fragment,
     null,
-    plain.length === 0
-      ? null
-      : React.createElement(
-          SLOT_TEMPLATE_ELEMENT,
-          { htmlFor: island },
-          plain.map((name) =>
-            React.createElement(
-              SLOT_ELEMENT,
-              { key: name, name, style: slotStyle },
-              slots.trees.get(name)?.element,
-            ),
-          ),
-        ),
-    names.map((name) => {
-      const content = slots.trees.get(name)?.unplaced;
-      return content
-        ? React.createElement(SLOT_ELEMENT, { key: name, name, for: island, hidden: true }, content)
-        : null;
-    }),
+    plain.length > 0
+      ? React.createElement(SLOT_TEMPLATE_ELEMENT, { htmlFor: island }, plain)
+      : null,
+    rebuilt,
   );
 }
 

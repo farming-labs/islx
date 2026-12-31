@@ -32,8 +32,8 @@ import {
 } from "../protocol/wire";
 import type { RenderedElementsPayload } from "../client/element-reviver";
 import { mergeSlotHostProps } from "./island";
-import { findSlot } from "./slots";
-import { createSlotTree } from "./tree";
+import { findSlot, pagesOf } from "./slots";
+import { createSlotTree, withSlotProps } from "./tree";
 
 /** React's form state after a `useActionState` form post, if the page carries one. */
 function readFormState(document: Document): unknown {
@@ -123,6 +123,14 @@ function HostSlot({
   );
 }
 
+/** A slot the browser rebuilt, where the island places it. */
+function TreeSlot({
+  content,
+  ...given
+}: { content: React.ReactNode } & Record<string, unknown>): React.ReactNode {
+  return withSlotProps(content, given);
+}
+
 /**
  * Where a revive is: the objects, arrays, maps and sets above the value, revived (what a cycle
  * reference names), and the highest of them a cycle reference below has named.
@@ -198,13 +206,11 @@ function reviveUncached(
     slotsRevived++;
     const name = object[TAG_VALUE];
     if (object[SLOT_TREE_FIELD] === 1) {
-      const tree = preparedSlots.get(container)?.get(name);
-      if (tree === undefined) throw new Error(`the server tree of slot ${name} was not prepared`);
-      return React.createElement(
-        SLOT_ELEMENT,
-        { key: name, name, style: { display: "contents" } },
-        tree,
-      );
+      const prepared = preparedSlots.get(container);
+      if (!prepared?.has(name)) {
+        throw new Error(`the server tree of slot ${name} was not prepared`);
+      }
+      return React.createElement(TreeSlot, { key: name, content: prepared.get(name) });
     }
     const host = object[SLOT_HOST_FIELD] as SlotHostReference | undefined;
     if (host && typeof host.t === "string" && host.p && typeof host.p === "object") {
@@ -317,12 +323,11 @@ function settleArrivedPromises(): void {
   }
 }
 
-// The island's document, then the page: an island read from a parsed response (kept across a
-// refresh) ends up on the page, where its outcome streams in.
+// The island's page, then the document: an island read from a parsed response (kept across a
+// refresh) ends up in the document, where its outcome streams in.
 function findPromiseScript(container: Element, name: string): Element | null {
-  const documents = new Set([container.ownerDocument, globalThis.document].filter(Boolean));
-  for (const document of documents) {
-    for (const script of document.querySelectorAll(`script[type="${PROMISE_SCRIPT_TYPE}"]`)) {
+  for (const page of pagesOf(container)) {
+    for (const script of page.querySelectorAll(`script[type="${PROMISE_SCRIPT_TYPE}"]`)) {
       if (script.getAttribute("name") === name) return script;
     }
   }
@@ -479,9 +484,9 @@ export function createReviver(options: ReviverOptions) {
     await Promise.all(
       Array.from(names, async (name) => {
         const slot = findSlot(container, name);
-        const tree = slot && (await createSlotTree(slot, name, trees));
+        const tree = slot && (await createSlotTree([container, slot], name, trees));
         if (!tree) throw new Error(`slot ${name} has no server tree`);
-        prepared.set(name, tree);
+        prepared.set(name, tree.content);
       }),
     );
     preparedSlots.set(container, prepared);
@@ -513,14 +518,13 @@ export function createReviver(options: ReviverOptions) {
     async reviveElements({ s: scope, h: html }: RenderedElementsPayload): Promise<unknown> {
       const template = document.createElement("template");
       template.innerHTML = html;
-      const tree = await createSlotTree(template.content, scope, trees);
-      return (
-        tree ??
-        React.createElement(HTML_ELEMENT, {
-          style: { display: "contents" },
-          dangerouslySetInnerHTML: { __html: html },
-        })
-      );
+      const tree = await createSlotTree([template.content], scope, trees);
+      return tree
+        ? tree.content
+        : React.createElement(HTML_ELEMENT, {
+            style: { display: "contents" },
+            dangerouslySetInnerHTML: { __html: html },
+          });
     },
     readFormState,
     /** Stops waiting for the promises of islands inside `scope`, which left the page. */

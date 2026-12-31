@@ -15,10 +15,12 @@ export function hasArrived(script: Element): boolean {
 }
 
 /**
- * React streams Suspense content that resolves late into a hidden `<div id="S:n">`, then moves it
- * into place. Its islands hydrate once moved, not while staged.
+ * React streams Suspense content that resolves late into a hidden element with an `S:n` id, then
+ * moves it into place. Its islands hydrate once moved, not while staged. The element is a `<div>`,
+ * or what the content needs around it: `<table hidden><tbody id="S:0">`, `<svg aria-hidden>`.
  */
-export const STREAM_STAGING = 'div[hidden][id^="S:"]';
+export const STREAM_STAGING =
+  ':is(div, table)[hidden][id^="S:"], table[hidden] [id^="S:"], :is(svg, math)[aria-hidden][id^="S:"]';
 
 /** What React writes at the start of a boundary whose content still streams. */
 export const PENDING_BOUNDARY = "$?";
