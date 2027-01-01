@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React, {
   act,
+  Children,
   createContext,
   use,
   useCallback,
@@ -329,6 +330,58 @@ describe("server tree pages", () => {
       "server child <strong>42</strong>",
     );
     expect(container.querySelectorAll("li")).toHaveLength(2);
+  });
+
+  it("does not ask for keys in a server component's children, only in lists without them", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = () =>
+      consoleError.mock.calls
+        .map(([message]) => String(message))
+        .filter((text) => /key/.test(text));
+    const Titled = ({ children }: { children: ReactNode }) => (
+      <section>
+        <h2>title</h2>
+        {children}
+      </section>
+    );
+    const Page = ({ names }: { names: ReactNode }) => (
+      <Titled>
+        <Card title="card">first</Card>
+        <ul>{names}</ul>
+      </Titled>
+    );
+    const keyed = (
+      <Page
+        names={["a", "b"].map((name) => (
+          <li key={name}>
+            <Card title="card">{name}</Card>
+          </li>
+        ))}
+      />
+    );
+    const { container, errors } = await hydratePage(await renderPage(keyed));
+    expect(container.querySelectorAll("li")).toHaveLength(2);
+    expect([...errors, ...warnings()]).toEqual([]);
+
+    // The server reports this one, as React does for a page that it renders itself.
+    const html = await renderPage(
+      <Page
+        names={["a", "b"].map((name) => (
+          <li>
+            <Card title="card">{name}</Card>
+          </li>
+        ))}
+      />,
+    );
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toContain('unique "key" prop');
+    await hydratePage(html);
+    expect(warnings()).toHaveLength(1);
+
+    // So it does for elements that got their keys from React.Children.
+    const unkeyed = [["a", "b"].map((name) => <Card title={name}>{name}</Card>)];
+    await hydratePage(await renderPage(<ol>{Children.toArray(unkeyed)}</ol>));
+    expect(warnings()).toHaveLength(2);
   });
 
   it("passes resolved promises to client components without suspending hydration", async () => {
