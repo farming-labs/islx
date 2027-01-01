@@ -4,8 +4,8 @@
  *
  * Calls run one at a time, in order, as React expects of actions. After each, the page refreshes
  * (through the framework's router) so it shows what the action changed; a redirect from the
- * action navigates instead. An action this server no longer knows, as after a deploy, reloads the
- * page.
+ * action navigates instead. Calls that only read run together, without a refresh. An action this
+ * server no longer knows, as after a deploy, reloads the page.
  */
 import { decode, encode, type EncodeOptions } from "../protocol/codec";
 import { emit } from "./hooks";
@@ -124,6 +124,7 @@ async function call(
   reference: ClientReference,
   args: unknown[],
   page: string,
+  answer: { redirect?: string },
   request?: ActionRequestInit,
 ): Promise<unknown> {
   const all = [...reference.bound, ...args];
@@ -222,7 +223,7 @@ async function call(
   const navigator = state().navigator;
   if (typeof payload.redirect === "string") {
     streamed?.start();
-    reference.redirect = payload.redirect;
+    answer.redirect = payload.redirect;
     if (navigator.navigate) await navigator.navigate(payload.redirect);
     else location.assign(payload.redirect);
     return undefined;
@@ -244,7 +245,7 @@ async function call(
   }
   // The caller's pending state (`useFormStatus`, `useActionState`) lasts until the page shows
   // what the action changed.
-  if (navigator.refresh) await navigator.refresh();
+  if (navigator.refresh && !request?.readOnly) await navigator.refresh();
   return result;
 }
 
@@ -253,31 +254,36 @@ function createReference(reference: ClientReference): AnyFunction {
   const fn = (...args: unknown[]) => {
     const { id, name } = reference;
     let startedAt = 0;
+    // What the `actionEnd` hook tells of the answer.
+    const answer: { redirect?: string } = {};
     // A call goes to the page it was made on. One that waits in the queue may be sent after a
     // navigation, and the page there may not take calls: a static host refuses a POST to a file.
     const page = location.href;
     const run = async (request?: ActionRequestInit) => {
       emit("action", { id, name });
       startedAt = performance.now();
-      reference.redirect = undefined;
-      return call(reference, args, page, request);
+      return call(reference, args, page, answer, request);
     };
-    // The calls before this one, as they stand now: `next` may run after this call has queued.
+    // The calls before this one that may write, as they stand now: `next` may run after this call
+    // has queued.
     const previous = client.queue;
     const queued = (request?: ActionRequestInit) => previous.then(() => run(request));
     // The interceptor sees the call when it is made (a framework may read what it was doing then),
     // and `next` sends it in turn.
     const interceptor = client.interceptor;
     let sent: Promise<unknown>;
+    let readOnly = false;
     if (!interceptor) {
       sent = queued();
     } else {
       let stale = false;
-      const next = (request?: ActionRequestInit) =>
-        queued(request).then((value) => {
+      const next = (request?: ActionRequestInit) => {
+        if (request?.readOnly) readOnly = true;
+        return queued(request).then((value) => {
           if (value === STALE) stale = true;
           return value;
         });
+      };
       try {
         sent = Promise.resolve(
           interceptor({ id, name, args: [...reference.bound, ...args] }, next),
@@ -289,13 +295,12 @@ function createReference(reference: ClientReference): AnyFunction {
     const result = sent.then(
       (value) => {
         if (value !== STALE) {
-          const { redirect } = reference;
           emit("actionEnd", {
             id,
             name,
             ok: true,
             duration: performance.now() - startedAt,
-            redirect,
+            redirect: answer.redirect,
           });
         }
         return value;
@@ -305,11 +310,13 @@ function createReference(reference: ClientReference): AnyFunction {
         throw error;
       },
     );
-    // The next call waits for this one, whether it succeeds or not.
-    client.queue = result.then(
-      () => {},
-      () => {},
-    );
+    // The next call waits for this one, whether it succeeds or not, unless this one only reads.
+    if (!readOnly) {
+      client.queue = result.then(
+        () => {},
+        () => {},
+      );
+    }
     // The page is reloading: nothing waiting on this call should continue.
     return result.then((value) => (value === STALE ? new Promise<never>(() => {}) : value));
   };

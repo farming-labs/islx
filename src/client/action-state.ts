@@ -27,6 +27,12 @@ export interface ActionCall {
 export interface ActionRequestInit {
   /** Headers sent with the call. islx's own headers win over one of the same name. */
   headers?: Record<string, string>;
+  /**
+   * The action only reads. The call waits for the calls made before it that may write, and runs
+   * beside other reads; no later call waits for it, and the page does not refresh after it. Known
+   * when `next` is called before the interceptor returns; otherwise later calls wait as usual.
+   */
+  readOnly?: boolean;
 }
 
 /** What a call rejects with when the server answers it with an error status. */
@@ -52,8 +58,6 @@ export interface ClientReference {
   bound: unknown[];
   /** The action's name, for hooks: the export name of an imported action. */
   name?: string;
-  /** Set by a call answered with a redirect, for the `actionEnd` hook. */
-  redirect?: string;
 }
 
 /** @internal The page's action state, shared by every copy of this module. */
