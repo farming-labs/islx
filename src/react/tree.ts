@@ -37,6 +37,13 @@ import {
 } from "./island";
 import { treeListeners, type TreeUpdateListener } from "./tree-updates";
 
+// A bundled server reads each export of a namespace through a getter. A tree reads these for every
+// value.
+const isValidElement = React.isValidElement;
+const Fragment = React.Fragment;
+const StrictMode = React.StrictMode;
+const Suspense = React.Suspense;
+
 const MEMO_TYPE = Symbol.for("react.memo");
 const FORWARD_REF_TYPE = Symbol.for("react.forward_ref");
 /** The element around server HTML a tree cannot represent; its `name` is the HTML's id. */
@@ -352,18 +359,19 @@ function plainHostSize(node: unknown, sizes: Map<object, number | null>): number
     }
     return size;
   }
-  if (!React.isValidElement(node)) return null;
+  if (!isValidElement(node)) return null;
   const known = sizes.get(node);
   if (known !== undefined) return known;
   let size: number | null = null;
   const type = node.type;
   const props = (node.props ?? {}) as Record<string, unknown>;
-  if (type === React.Fragment) {
+  if (type === Fragment) {
     size = plainHostSize(props.children, sizes);
     if (size !== null) size += 12;
   } else if (typeof type === "string" && !DYNAMIC_HTML_TAGS.has(type)) {
     size = type.length + 30;
-    for (const [name, value] of Object.entries(props)) {
+    for (const name of Object.keys(props)) {
+      const value = props[name];
       if (value === undefined || (name === "ref" && value === null)) continue;
       const valueSize =
         name === "children"
@@ -558,59 +566,108 @@ function recover<T>(
   return result instanceof Promise ? result.catch(onError) : result;
 }
 
-/** `resolve` over `items`, started together like `Promise.all(items.map(resolve))`. */
-function resolveAll<T>(
-  items: readonly T[],
-  resolve: (item: T) => MaybePromise<TreeValue>,
+/** Nobody reads these then: their rejection is not the one reported. */
+function ignoreRejections(values: readonly unknown[]): void {
+  for (const value of values) if (value instanceof Promise) value.catch(() => {});
+}
+
+/** An array's entries, resolved together like `Promise.all(items.map(resolve))`. */
+function resolveList(
+  state: ResolveState,
+  items: readonly unknown[],
+  context: ResolveContext,
+  above: Ancestors,
 ): MaybePromise<TreeValue[]> {
   const values: MaybePromise<TreeValue>[] = [];
   let pending = false;
   try {
     for (const item of items) {
-      const value = resolve(item);
+      const value = resolveValue(state, item, context, above);
       if (value instanceof Promise) pending = true;
       values.push(value);
     }
   } catch (error) {
-    // The entries already started settle unobserved: their rejection is not the one reported.
-    for (const value of values) if (value instanceof Promise) value.catch(() => {});
+    ignoreRejections(values);
     throw error;
   }
   return pending ? Promise.all(values) : (values as TreeValue[]);
 }
 
-function resolveProps(
+/** An object's properties, resolved together, but for those that `isLeftOut` leaves out. */
+function resolveObject(
   state: ResolveState,
-  props: Record<string, unknown>,
+  object: Record<string, unknown>,
   context: ResolveContext,
-  host: boolean,
+  above?: Ancestors,
+  isLeftOut?: (name: string, value: unknown) => boolean,
 ): MaybePromise<{ [key: string]: TreeValue }> {
-  const entries = Object.entries(props).filter(([name, value]) => {
-    // A client component's undefined prop keeps its key, as in RSC.
-    if (value === undefined && host) return false;
-    if (name === "ref") {
-      if (value === null) return false;
-      throw new UnsupportedNode("receives a ref");
+  const resolved: { [key: string]: TreeValue } = {};
+  let pending: Promise<void>[] | undefined;
+  try {
+    for (const name of Object.keys(object)) {
+      const value = object[name];
+      if (isLeftOut?.(name, value)) continue;
+      const result = resolveValue(state, value, context, above);
+      if (name === "__proto__") {
+        // An ordinary key, as in JSON.
+        Object.defineProperty(resolved, name, {
+          value: null,
+          configurable: true,
+          enumerable: true,
+          writable: true,
+        });
+      }
+      if (result instanceof Promise) {
+        // Its place among the others.
+        resolved[name] = null;
+        (pending ??= []).push(result.then((settled) => void (resolved[name] = settled)));
+      } else {
+        resolved[name] = result;
+      }
     }
-    if (host && typeof value === "function") {
-      throw new UnsupportedNode(`passes a function to <${String(name)}>`);
-    }
-    return true;
-  });
-  return after(
-    resolveAll(entries, ([, value]) => resolveValue(state, value, context, new Set())),
-    (values) => Object.fromEntries(entries.map(([name], index) => [name, values[index]!])),
-  );
+  } catch (error) {
+    if (pending) ignoreRejections(pending);
+    throw error;
+  }
+  return pending ? Promise.all(pending).then(() => resolved) : resolved;
+}
+
+/** The children of an element resolve on their own. */
+function isLeftOutOfClient(name: string, value: unknown): boolean {
+  if (name === "children") return true;
+  if (name !== "ref") return false;
+  if (value === null) return true;
+  throw new UnsupportedNode("receives a ref");
+}
+
+function isLeftOutOfHost(name: string, value: unknown): boolean {
+  // A client component's undefined prop keeps its key, as in RSC.
+  if (value === undefined || isLeftOutOfClient(name, value)) return true;
+  if (typeof value === "function") throw new UnsupportedNode(`passes a function to <${name}>`);
+  return false;
+}
+
+/** The objects around a value, from the inside out. */
+interface Ancestors {
+  value: object;
+  parent?: Ancestors;
+}
+
+function nestValue(value: object, parent: Ancestors | undefined): Ancestors {
+  for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+    if (ancestor.value === value) throw new UnsupportedNode("passes a circular value");
+  }
+  return { value, parent };
 }
 
 async function resolveThenable(
   state: ResolveState,
   value: PromiseLike<unknown>,
   context: ResolveContext,
-  seen: Set<object>,
+  above: Ancestors | undefined,
 ): Promise<TreeValue> {
   try {
-    return { $: "P", v: await resolveValue(state, await value, context, seen) };
+    return { $: "P", v: await resolveValue(state, await value, context, above) };
   } catch (error) {
     if (error instanceof UnsupportedInParserSensitiveElement) throw error;
     throw new UnsupportedNode("passes a promise that does not resolve to a serializable value");
@@ -621,13 +678,20 @@ function resolveValue(
   state: ResolveState,
   value: unknown,
   context: ResolveContext,
-  seen: Set<object>,
+  above?: Ancestors,
 ): MaybePromise<TreeValue> {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "object") {
+    if (isValidElement(value)) {
+      return resolveElement(state, value as React.ReactElement<Record<string, unknown>>, context);
+    }
+    if (Array.isArray(value) && !isThenable(value)) {
+      return resolveList(state, value, context, nestValue(value, above));
+    }
+  }
   // Values JSON cannot hold (Date, BigInt, undefined, …) travel tagged.
   const leaf = encodeLeaf(value);
   if (leaf) return leaf as TreeValue;
-  if (value === null) return null;
-  if (typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : { $: "n", v: String(value) };
   }
@@ -640,52 +704,23 @@ function resolveValue(
     }
   }
   if (typeof value !== "object") throw new UnsupportedNode(`passes a ${typeof value} value`);
-  if (React.isValidElement(value)) {
-    return resolveElement(state, value as React.ReactElement<Record<string, unknown>>, context);
-  }
-  if (isThenable(value)) return resolveThenable(state, value, context, seen);
-  if (seen.has(value)) throw new UnsupportedNode("passes a circular value");
-  seen.add(value);
-  let result: MaybePromise<TreeValue>;
-  try {
-    result = resolveContainer(state, value, context, seen);
-  } catch (error) {
-    seen.delete(value);
-    throw error;
-  }
-  if (result instanceof Promise) return result.finally(() => seen.delete(value));
-  seen.delete(value);
-  return result;
-}
-
-/** An array, Map, Set or plain object, entry by entry. */
-function resolveContainer(
-  state: ResolveState,
-  value: object,
-  context: ResolveContext,
-  seen: Set<object>,
-): MaybePromise<TreeValue> {
-  if (Array.isArray(value)) {
-    return resolveAll(value, (entry) => resolveValue(state, entry, context, seen));
-  }
+  if (isThenable(value)) return resolveThenable(state, value, context, above);
+  const own = nestValue(value, above);
   if (value instanceof Map) {
-    return after(resolveValue(state, Array.from(value), context, seen), (v) => ({ $: "M", v }));
+    return after(resolveValue(state, Array.from(value), context, own), (v) => ({ $: "M", v }));
   }
   if (value instanceof Set) {
-    return after(resolveValue(state, Array.from(value), context, seen), (v) => ({ $: "S", v }));
+    return after(resolveValue(state, Array.from(value), context, own), (v) => ({ $: "S", v }));
   }
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) {
     throw new UnsupportedNode("passes a class instance");
   }
   // A key whose value is undefined stays, as `{"$":"u"}`.
-  const entries = Object.entries(value);
   return after(
-    resolveAll(entries, ([, entry]) => resolveValue(state, entry, context, seen)),
-    (values): TreeValue => {
-      const object = Object.fromEntries(entries.map(([name], index) => [name, values[index]!]));
-      return Object.prototype.hasOwnProperty.call(object, "$") ? { $: "o", v: object } : object;
-    },
+    resolveObject(state, value as Record<string, unknown>, context, own),
+    (object): TreeValue =>
+      Object.prototype.hasOwnProperty.call(object, "$") ? { $: "o", v: object } : object,
   );
 }
 
@@ -742,26 +777,29 @@ function resolveElementType(
         : null;
     return recover(
       () => {
-        const { children, ...rest } = props;
-        return after(resolveProps(state, rest, context, true), (resolved) => {
-          if (children === undefined) return hostNode(resolved);
-          if (
-            plainChildren !== null &&
-            plainChildren >= STATIC_HTML_MIN_JSON &&
-            Object.values(resolved).every(isPlainData)
-          ) {
-            const id = state.nextId++;
-            state.staticHtml!.set(id, { type: tag, props: resolved, source: children });
-            return withKey({ $: "h", t: tag, p: resolved, s: id });
-          }
-          const childContext: ResolveContext = context.elementProp
-            ? { parserSensitive, elementProp: true }
-            : { parserSensitive };
-          return after(resolveValue(state, children, childContext, new Set()), (value) => {
-            resolved.children = value;
-            return hostNode(resolved);
-          });
-        });
+        const { children } = props;
+        return after(
+          resolveObject(state, props, context, undefined, isLeftOutOfHost),
+          (resolved) => {
+            if (children === undefined) return hostNode(resolved);
+            if (
+              plainChildren !== null &&
+              plainChildren >= STATIC_HTML_MIN_JSON &&
+              Object.values(resolved).every(isPlainData)
+            ) {
+              const id = state.nextId++;
+              state.staticHtml!.set(id, { type: tag, props: resolved, source: children });
+              return withKey({ $: "h", t: tag, p: resolved, s: id });
+            }
+            const childContext: ResolveContext = context.elementProp
+              ? { parserSensitive, elementProp: true }
+              : { parserSensitive };
+            return after(resolveValue(state, children, childContext), (value) => {
+              resolved.children = value;
+              return hostNode(resolved);
+            });
+          },
+        );
       },
       (error) => {
         if (error instanceof UnsupportedInParserSensitiveElement && !context.parserSensitive) {
@@ -772,17 +810,17 @@ function resolveElementType(
     );
   }
 
-  if (type === React.Fragment || type === React.StrictMode) {
-    return after(resolveValue(state, props.children, context, new Set()), (c) =>
+  if (type === Fragment || type === StrictMode) {
+    return after(resolveValue(state, props.children, context), (c) =>
       classifyStaticFragment(state, withKey({ $: "f", c })),
     );
   }
 
-  if (type === React.Suspense) {
+  if (type === Suspense) {
     const id = state.nextId++;
-    return after(resolveValue(state, props.fallback, context, new Set()), (fallback) => {
+    return after(resolveValue(state, props.fallback, context), (fallback) => {
       const encoded = new Promise<TreeValue>((resolve) =>
-        resolve(resolveValue(state, props.children, context, new Set())),
+        resolve(resolveValue(state, props.children, context)),
       ).catch((error) => {
         if (error instanceof UnsupportedNode) {
           return serverHtmlNode(
@@ -807,7 +845,7 @@ function resolveElementType(
 
   const clientReference = getClientReference(type);
   if (clientReference) {
-    const { children, ...rest } = props;
+    const { children } = props;
     const clientNode = (resolved: { [key: string]: TreeValue }): TreeValue => {
       if (Object.values(resolved).some(isServerHtmlPart)) state.clonableParts = true;
       state.components.set(
@@ -822,10 +860,10 @@ function resolveElementType(
       });
     };
     return after(
-      resolveProps(state, rest, { ...context, elementProp: true }, false),
+      resolveObject(state, props, { ...context, elementProp: true }, undefined, isLeftOutOfClient),
       (resolved) => {
         if (children === undefined) return clientNode(resolved);
-        return after(resolveValue(state, children, context, new Set()), (value) => {
+        return after(resolveValue(state, children, context), (value) => {
           resolved.children = value;
           return clientNode(resolved);
         });
@@ -881,7 +919,7 @@ function resolveElementType(
     named: 0,
   });
   return after(isThenable(rendered) ? Promise.resolve(rendered) : rendered, (value) =>
-    after(resolveValue(state, value, context, new Set()), (resolved) =>
+    after(resolveValue(state, value, context), (resolved) =>
       key === null ? resolved : classifyStaticFragment(state, { $: "f", k: key, c: resolved }),
     ),
   );
@@ -1533,7 +1571,7 @@ export async function renderServerTree(
     actions: new Map(),
     staticHtml: new Map(),
   };
-  const tree = await resolveValue(state, element, { parserSensitive: false }, new Set());
+  const tree = await resolveValue(state, element, { parserSensitive: false });
   const held = options.held && options.held.size > 0 ? options.held : null;
   const encode: EncodeTreePayload = (payload) => {
     const addressed = hook.address(payload, held);
@@ -2137,7 +2175,7 @@ export async function renderSlotTree(
     chunks: new Map(),
     actions: new Map(),
   };
-  const tree = await resolveValue(state, element, { parserSensitive: false }, new Set());
+  const tree = await resolveValue(state, element, { parserSensitive: false });
   const encode: EncodeTreePayload = (payload) => {
     const addressed = hook.address(payload, held);
     return {

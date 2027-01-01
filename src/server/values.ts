@@ -229,9 +229,49 @@ export function addressValues(
       if (inner === 0) depths.delete(value);
     }
   };
+  /** The length of the full JSON of what `encodeTree` returned last, counted as `encode` does. */
+  let treeLength = 0;
+  const names = new Map<string, string>();
+  // `encode` for a server tree, which is JSON already and has no cycle. A page has thousands of
+  // values, so this one makes no array for each.
+  const encodeTree = (value: unknown, parent: string[]): string => {
+    if (value === null || typeof value !== "object") {
+      const json = JSON.stringify(value);
+      treeLength = json.length;
+      const isLarge = typeof value === "string" && json.length >= minLength;
+      return isLarge ? reference(json, [], parent) : json;
+    }
+    // The keys that the value refers to go after those of its siblings, until they are its own.
+    const start = parent.length;
+    let length = 2;
+    let json = "";
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        json += json === "" ? encodeTree(entry, parent) : `,${encodeTree(entry, parent)}`;
+        length += treeLength + 1;
+      }
+      json = `[${json}]`;
+    } else {
+      for (const key of Object.keys(value)) {
+        let name = names.get(key);
+        if (name === undefined) names.set(key, (name = `${JSON.stringify(key)}:`));
+        if (json !== "") json += ",";
+        json += name + encodeTree((value as Record<string, unknown>)[key], parent);
+        length += name.length + treeLength + 1;
+      }
+      json = `{${json}}`;
+    }
+    treeLength = length;
+    // As in `encodeObject`.
+    const wrapper = parent.length === start + 1 && json.length < minLength / 4;
+    return length >= minLength && !wrapper ? reference(json, parent.splice(start), parent) : json;
+  };
   const roots: string[] = [];
   const json = `{${Object.entries(props)
-    .map(([key, entry]) => `${JSON.stringify(key)}:${encode(entry, roots)[0]}`)
+    .map(([key, entry]) => {
+      const value = encoded ? encodeTree(entry, roots) : encode(entry, roots)[0];
+      return `${JSON.stringify(key)}:${value}`;
+    })
     .join(",")}}`;
   return { json, values, roots };
 }
