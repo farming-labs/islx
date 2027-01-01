@@ -174,7 +174,10 @@ index in the call, as React Server Components send a temporary reference. The ac
 stand-in: reading or changing it throws, and so does passing it to a client component's props. Returned, it goes
 back as the same `t`, and the browser puts its own value there. A stand-in only goes back in the
 result of the call that sent it. The browser runs calls one at a time, in order, and refreshes the
-page after each one (a redirect navigates instead).
+page after each one (a redirect navigates instead). A call that only reads (`readOnly` in the
+interceptor's `next`) waits for the earlier calls that may write, and runs beside other reads; no
+call waits for it, and no refresh follows it. The interceptor calls `next` before it returns:
+after that, later calls wait for this one as for any other.
 
 **Posted by a form without JavaScript:** React writes the fields while it renders the form, for
 `<form action>` and `<button formAction>`:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.34
+
+- A framework's action interceptor can mark a call that only reads: `next({ readOnly: true })`. Such
+  calls run together instead of one at a time, no later call waits for them, and the page does not
+  refresh after them. They still wait for the earlier calls that may write, so a read sees what those
+  wrote. A page that reads data through several server functions gets it in the time of the slowest.
+  The interceptor must call `next` before it returns; later calls wait for a call marked after that.
+
 ## 0.0.33
 
 - A page hydrates when a client component does not render the Suspense content it got, such as the

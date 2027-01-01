@@ -5,6 +5,7 @@ import {
   decodeActionReference,
   setActionInterceptor,
   setActionNavigator,
+  setClientHooks,
   type ActionResponseError,
 } from "@farm.js/islx/client";
 
@@ -32,6 +33,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   setActionNavigator({});
   setActionInterceptor(undefined);
+  setClientHooks(undefined);
 });
 
 describe("client references", () => {
@@ -237,6 +239,72 @@ describe("an action interceptor", () => {
       // The browser writes a form's content type, with its boundary.
       { "x-release": "for two", "F-Action": "two" },
     ]);
+  });
+
+  it("runs calls that only read together, after the writes before them", async () => {
+    const order: string[] = [];
+    const release = new Map<string, () => void>();
+    mockFetch(async ({ headers }) => {
+      const id = headers["F-Action"]!;
+      order.push(`send ${id}`);
+      await new Promise<void>((resolve) => release.set(id, resolve));
+      return id === "gone" ? json({ redirect: "/login" }) : json({ result: id });
+    });
+    setActionNavigator({
+      refresh: () => void order.push("refresh"),
+      navigate: (href) => void order.push(`navigate ${href}`),
+    });
+    setActionInterceptor((call, next) => next({ readOnly: !call.id.startsWith("save") }));
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const save = createServerReference("save")();
+    const orders = createServerReference("orders")();
+    const totals = createServerReference("totals")();
+    await settle();
+    expect(order).toEqual(["send save"]);
+    release.get("save")!();
+    expect(await save).toBe("save");
+    await settle();
+    expect(order.splice(0)).toEqual(["send save", "refresh", "send orders", "send totals"]);
+    // A write does not wait for the reads, which may end in any order.
+    const second = createServerReference("save2")();
+    await settle();
+    expect(order.splice(0)).toEqual(["send save2"]);
+    release.get("totals")!();
+    expect(await totals).toBe("totals");
+    release.get("orders")!();
+    expect(await orders).toBe("orders");
+    expect(order).toEqual([]);
+    release.get("save2")!();
+    await second;
+    // A redirect still navigates.
+    const gone = createServerReference("gone")();
+    await settle();
+    release.get("gone")!();
+    expect(await gone).toBeUndefined();
+    expect(order).toEqual(["refresh", "send gone", "navigate /login"]);
+  });
+
+  it("reports the redirect of each read of one action", async () => {
+    const release: (() => void)[] = [];
+    mockFetch(async (_sent, index) => {
+      await new Promise<void>((resolve) => (release[index] = resolve));
+      return index === 0 ? json({ redirect: "/login" }) : json({ result: index });
+    });
+    setActionNavigator({ navigate: () => {} });
+    setActionInterceptor((_call, next) => next({ readOnly: true }));
+    const ended: unknown[] = [];
+    setClientHooks({ actionEnd: (event) => void ended.push(event.redirect) });
+    const read = createServerReference("read-twice");
+    const first = read(1);
+    await vi.waitFor(() => expect(release).toHaveLength(1));
+    const second = read(2);
+    await vi.waitFor(() => expect(release).toHaveLength(2));
+    // The redirect of the first is not told of the second, which ends after it.
+    release[0]!();
+    await first;
+    release[1]!();
+    expect(await second).toBe(1);
+    expect(ended).toEqual(["/login", undefined]);
   });
 
   it("gets the response of a call the server refused", async () => {
