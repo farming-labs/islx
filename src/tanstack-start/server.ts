@@ -34,7 +34,7 @@ export const islandsHandler: HandlerCallback<AnyRouter> = defineHandlerCallback(
     if (held.size > 0) responseHeaders.set("Cache-Control", "private, no-store");
     const children = React.createElement(
       IslandsProvider,
-      { held },
+      { held, nonce: router.options.ssr?.nonce },
       React.createElement(StartServer, { router }),
     );
     if (!request.headers.has(RENDER_HEADER)) {

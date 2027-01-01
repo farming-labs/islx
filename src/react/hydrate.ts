@@ -10,6 +10,7 @@ import { emit } from "../client/hooks";
 import type { IslandStrategy, scheduleHydration } from "../client/schedule";
 import {
   hasArrived,
+  fillTemplates,
   hasPendingContent,
   isStreaming,
   PENDING_BOUNDARY,
@@ -17,12 +18,13 @@ import {
 } from "../client/streamed-script";
 import type { ValueStore } from "../client/value-store";
 import {
-  ID_POSITION_ATTRIBUTE,
-  HYDRATED_ATTRIBUTE,
   FORM_STATE_SCRIPT_TYPE,
+  HYDRATED_ATTRIBUTE,
+  ID_POSITION_ATTRIBUTE,
   ISLAND_ELEMENT,
   PROMISE_TAG,
   PROPS_SCRIPT_TYPE,
+  SLOT_ELEMENT,
   SLOT_TAG,
   STREAM_TAG,
   TAG,
@@ -120,7 +122,18 @@ function awaitsProps(container: Element): boolean {
  * it again in the browser, so the island hydrates once React has revealed it.
  */
 function awaitsStreamedContent(container: Element): boolean {
-  return container.ownerDocument.readyState !== "loading" && hasPendingContent(container);
+  if (container.ownerDocument.readyState === "loading") return false;
+  if (hasPendingContent(container) || fillTemplates(container)) return true;
+  // The slots it did not place follow it.
+  const id = container.getAttribute("props");
+  for (
+    let slot = container.nextElementSibling;
+    slot && (slot.localName === "script" || slot.getAttribute("for") === id);
+    slot = slot.nextElementSibling
+  ) {
+    if (slot.localName === SLOT_ELEMENT && fillTemplates(slot)) return true;
+  }
+  return false;
 }
 
 /**

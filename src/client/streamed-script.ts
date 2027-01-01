@@ -1,3 +1,5 @@
+import { HTML_TEMPLATE_ELEMENT, STAND_IN_ATTRIBUTE, STAND_IN_PREFIX } from "../protocol/wire";
+
 /**
  * Whether a script's JSON has arrived. While the document streams, the parser adds a script
  * before its text, and the text in pieces, wherever the response is split: read then, an
@@ -22,12 +24,18 @@ export function hasArrived(script: Element): boolean {
 export const STREAM_STAGING =
   ':is(div, table)[hidden][id^="S:"], table[hidden] [id^="S:"], :is(svg, math)[aria-hidden][id^="S:"]';
 
+/** The stand-ins of places in a template, which stay when their content never comes. */
+const STAND_IN = `[id^="${STAND_IN_PREFIX}B:"]`;
+
 /** What React writes at the start of a boundary whose content still streams. */
 export const PENDING_BOUNDARY = "$?";
 
 /** Whether the page still streams, or React has yet to put content that arrived into place. */
 export function isStreaming(document: Document): boolean {
-  return document.readyState === "loading" || document.querySelector(STREAM_STAGING) !== null;
+  return (
+    document.readyState === "loading" ||
+    document.querySelector(`:is(${STREAM_STAGING}):not(${STAND_IN})`) !== null
+  );
 }
 
 /** Whether `root` holds a boundary whose content still streams, or waits for React to show it. */
@@ -40,6 +48,52 @@ export function hasPendingContent(root: ParentNode): boolean {
     if (data === PENDING_BOUNDARY || data === "$~") return true;
   }
   return false;
+}
+
+/**
+ * Moves the content that React put into stand-ins into the templates in `root`. Returns whether a
+ * template there still waits for content.
+ */
+export function fillTemplates(root: ParentNode): boolean {
+  let waits = false;
+  for (const template of root.querySelectorAll<HTMLTemplateElement>(
+    `${HTML_TEMPLATE_ELEMENT}[name]`,
+  )) {
+    for (const place of template.content.querySelectorAll('template[id^="B:"]')) {
+      const start = place.previousSibling as Comment | null;
+      const standIn = template.ownerDocument.getElementById(STAND_IN_PREFIX + place.id);
+      // It was in a fallback, whose content came.
+      if (!start) continue;
+      if (!standIn) {
+        // The parser runs the script that makes it next, unless a security policy stops that.
+        const script = template.nextElementSibling;
+        const stopped = script?.hasAttribute(STAND_IN_ATTRIBUTE) && hasArrived(script);
+        const loading = template.ownerDocument.readyState === "loading";
+        if (loading && !stopped && start.data === PENDING_BOUNDARY) waits = true;
+        continue;
+      }
+      // The content can have places of its own.
+      if (hasPendingContent(standIn)) {
+        waits = true;
+        continue;
+      }
+      // The fallback stays for content that failed.
+      if ((standIn.firstChild as Comment).data !== "$") continue;
+      // It is between the place and the end of the boundary.
+      let depth = 0;
+      for (let node = place.nextSibling; node; node = place.nextSibling) {
+        const data = node.nodeType === 8 ? (node as Comment).data : "";
+        if (data === "/$" || data === "/&") {
+          if (depth-- === 0) break;
+        } else if (/^(?:\$[?~!]?|&)$/.test(data)) depth++;
+        node.remove();
+      }
+      start.data = "$";
+      place.replaceWith(...Array.from(standIn.childNodes).slice(1, -1));
+      standIn.remove();
+    }
+  }
+  return waits;
 }
 
 /** Resolves once `arrived()`, or once the page that `root` is in has no more to stream. */

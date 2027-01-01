@@ -19,6 +19,10 @@
 - An island that was closed on the server, such as a dialog, shows Suspense content that streams.
   Children it does not show went into a `<template>`, where React cannot put streamed content. Those
   that the browser rebuilds now come as `<f-slot name for hidden>`, without their HTML.
+- So does one around server HTML (`<f-html>`) with Suspense content in it, such as a server component
+  that reads a context. That HTML stays in its template, and a small inline script gives React a
+  place in the document for the content. Give `IslandsProvider` the `nonce` of a Content Security
+  Policy for it. `renderToStream` and the TanStack Start handler do that themselves.
 - An island that fails while the page streams stays server HTML, with the content that arrives later.
 - Table rows and SVG shapes that stream count as streamed content. React sends them in a hidden
   `<table>` or `<svg>`, and only a hidden `<div>` was looked for, so their islands could start early.

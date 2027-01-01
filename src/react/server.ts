@@ -187,7 +187,13 @@ export async function renderToStream(
   const { render } = getContexts();
   const tree = React.createElement(
     render.Provider,
-    { value: { held: held && held.size > 0 ? held : null, sent: new Set<string>() } },
+    {
+      value: {
+        held: held && held.size > 0 ? held : null,
+        sent: new Set<string>(),
+        nonce: typeof options.nonce === "string" ? options.nonce : options.nonce?.script,
+      },
+    },
     element,
     formState ? React.createElement(FormStateScript, { formState }) : null,
   );

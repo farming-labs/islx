@@ -21,12 +21,19 @@ import {
   HTML_ELEMENT,
   HTML_TEMPLATE_ELEMENT,
   REFERENCE_TAG,
+  STAND_IN_ATTRIBUTE,
+  STAND_IN_PREFIX,
   TAG,
   TREE_SCRIPT_TYPE,
   VALUE_SCRIPT_TYPE,
 } from "../protocol/wire";
 import { createServerReference } from "../client/actions";
-import { hasPendingContent, whenStreamed } from "../client/streamed-script";
+import {
+  fillTemplates,
+  hasArrived,
+  hasPendingContent,
+  whenStreamed,
+} from "../client/streamed-script";
 import { getValueStore, type ValueStore } from "../client/value-store";
 import {
   getClientReference,
@@ -34,6 +41,7 @@ import {
   getIslandServerHook,
   isolateIslands,
   mergeSlotHostProps,
+  useNonce,
 } from "./island";
 import { treeListeners, type TreeUpdateListener } from "./tree-updates";
 
@@ -1364,6 +1372,9 @@ function RenderedBoundary({
   return children;
 }
 
+/** Makes the stand-ins of a template (`STAND_IN_ATTRIBUTE`). `fillTemplates` reads them. */
+const STAND_IN_SCRIPT = `(function(s){s.previousSibling.content.querySelectorAll('template[id^="B:"]').forEach(function(p){var d=document.createElement("div");d.hidden=true;d.id="${STAND_IN_PREFIX}"+p.id;d.append(p.previousSibling.cloneNode(),p.cloneNode(),document.createComment("/$"));document.head.append(d)});s.remove()})(document.currentScript)`;
+
 /**
  * What client components skip: server HTML parts in a `<template>`, and each Suspense chunk in a
  * boundary of its own, so it can stream later.
@@ -1408,6 +1419,7 @@ function createUnrenderedParts(
   // Renders after its client component, so the parts that component rendered are known by then; a
   // part rendered later, by a part of it that suspended first, renders in both places.
   function UnrenderedParts({ parts }: { parts: TreeParts }): React.ReactNode {
+    const nonce = useNonce();
     const html = parts.html.filter((id) => !rendered.html.has(id));
     const chunks = parts.chunks.filter((id) => !rendered.chunks.has(id));
     return React.createElement(
@@ -1416,9 +1428,18 @@ function createUnrenderedParts(
       html.length === 0
         ? null
         : React.createElement(
-            HTML_TEMPLATE_ELEMENT,
-            { [SERVER_HTML_ATTRIBUTE]: scopedName(scope, html[0]!) },
-            html.map((id) => part(id, `h${id}`)),
+            React.Fragment,
+            null,
+            React.createElement(
+              HTML_TEMPLATE_ELEMENT,
+              { [SERVER_HTML_ATTRIBUTE]: scopedName(scope, html[0]!) },
+              html.map((id) => part(id, `h${id}`)),
+            ),
+            React.createElement("script", {
+              [STAND_IN_ATTRIBUTE]: "",
+              nonce,
+              dangerouslySetInnerHTML: { __html: STAND_IN_SCRIPT },
+            }),
           ),
       chunks.map((id) =>
         React.createElement(
@@ -1789,6 +1810,10 @@ async function prepareTree(
       if (late !== null && isRendered(template)) lateChunks.add(late);
       const id = partId(template.getAttribute(SERVER_HTML_ATTRIBUTE));
       if (id !== null && !templates.has(id)) {
+        // The parser ran the script after it, which is gone then, or a security policy stopped it. A
+        // page that came whole, in a navigation, runs none.
+        const script = template.nextElementSibling;
+        if (script?.hasAttribute(STAND_IN_ATTRIBUTE) && hasArrived(script)) script.remove();
         if (isRendered(template)) templates.set(id, template.innerHTML);
         readParts(template.content.children);
         readStatic(template.content);
@@ -1800,6 +1825,12 @@ async function prepareTree(
   };
   // An island hydrates while the page still streams Suspense content inside it.
   const streams = roots.some(hasPendingContent);
+  // Not before the HTML its client components skipped is whole: they show it as it is now.
+  const fill = () => !roots.map(fillTemplates).includes(true);
+  const filled = async () => {
+    if (!fill()) await whenStreamed(roots[0]!, fill);
+  };
+  await filled();
   await loadComponents([payload.t, ...read()]);
 
   const arrivals = new Map<number, Promise<void>>();
@@ -1810,6 +1841,7 @@ async function prepareTree(
       const selector = `script[type="${CHUNK_SCRIPT_TYPE}"][name="${scopedName(scope, id)}"]`;
       const arrived = () => queryAll(selector).length > 0;
       arrival = whenStreamed(roots[0]!, arrived).then(async () => {
+        await filled();
         await loadComponents(read());
         if (!chunks.has(id)) throw serverComponentFailed();
       });
