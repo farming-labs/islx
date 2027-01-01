@@ -579,6 +579,20 @@ function ignoreRejections(values: readonly unknown[]): void {
   for (const value of values) if (value instanceof Promise) value.catch(() => {});
 }
 
+/** Lists that the app gave no keys, in development. React reports them when the server renders. */
+const unkeyedLists = /* @__PURE__ */ new WeakSet<readonly TreeValue[]>();
+
+/**
+ * Whether React would ask for the key of `item` in a list. It marks the children that JSX writes out
+ * with 1, and with 2 those that `React.Children` gave a key because the app did not.
+ */
+function lacksKey(item: unknown): boolean {
+  if (!React.isValidElement(item)) return false;
+  const { _store: store } = item as { _store?: { validated?: unknown } };
+  // No element has one in production.
+  return store !== undefined && (store.validated === 2 || (!store.validated && item.key === null));
+}
+
 /** An array's entries, resolved together like `Promise.all(items.map(resolve))`. */
 function resolveList(
   state: ResolveState,
@@ -598,7 +612,11 @@ function resolveList(
     ignoreRejections(values);
     throw error;
   }
-  return pending ? Promise.all(values) : (values as TreeValue[]);
+  const note = (list: TreeValue[]) => {
+    if (items.some(lacksKey)) unkeyedLists.add(list);
+    return list;
+  };
+  return pending ? Promise.all(values).then(note) : note(values as TreeValue[]);
 }
 
 /** An object's properties, resolved together, but for those that `isLeftOut` leaves out. */
@@ -1019,7 +1037,25 @@ function createTreeChildren(
   if (children === undefined) return [];
   const node = createTreeValue(children, resolver, inClient);
   // Spread a static child list the way JSX does, so React does not ask for keys.
-  return Array.isArray(children) ? (node as React.ReactNode[]) : [node as React.ReactNode];
+  return Array.isArray(children) && !unkeyedLists.has(children)
+    ? (node as React.ReactNode[])
+    : [node as React.ReactNode];
+}
+
+/**
+ * In development, React asks for keys in a list, but not in the children that JSX writes out. Here,
+ * the `{children}` of a server component are a list like any other. The server checked both, and
+ * has React report only the lists that lack keys.
+ */
+function markKeysChecked(items: unknown[], lackKeys: boolean): unknown[] {
+  for (const item of items) {
+    if (!React.isValidElement(item)) continue;
+    const { _store: store } = item as { _store?: { validated?: unknown } };
+    if (!store) break;
+    if (!lackKeys) store.validated = 1;
+    else if (item.key !== null) store.validated = 2;
+  }
+  return items;
 }
 
 function createTreeProps(
@@ -1061,7 +1097,10 @@ function collectParts(value: TreeValue, parts: TreeParts = { html: [], chunks: [
  */
 function createTreeValue(value: TreeValue, resolver: TreeResolver, inClient = false): unknown {
   if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((entry) => createTreeValue(entry, resolver, inClient));
+  if (Array.isArray(value)) {
+    const items = value.map((entry) => createTreeValue(entry, resolver, inClient));
+    return markKeysChecked(items, unkeyedLists.has(value));
+  }
   switch (value.$) {
     case "h": {
       const { props, children } = createTreeProps(

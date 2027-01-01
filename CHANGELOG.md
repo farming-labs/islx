@@ -38,6 +38,8 @@
   React Compiler. Such a component stayed server HTML (`<f-html>`), and its client components became
   islands that do not read the context around them. A component that calls another hook, such as
   `useContext`, resolves as before.
+- React no longer asks for keys, in development, in the `children` that a server component puts beside
+  other elements. It reports a list that has no keys once, where the server renders it.
 - The server makes a server tree and its payload in about half the time. The HTML is the same.
 
 ## 0.0.32
