@@ -20,22 +20,28 @@ export function hasArrived(script: Element): boolean {
  * React streams Suspense content that resolves late into a hidden element with an `S:n` id, then
  * moves it into place. Its islands hydrate once moved, not while staged. The element is a `<div>`,
  * or what the content needs around it: `<table hidden><tbody id="S:0">`, `<svg aria-hidden>`.
+ * Written out without `:is()`, whose lists the jsdom of some apps' tests cannot parse.
  */
-export const STREAM_STAGING =
-  ':is(div, table)[hidden][id^="S:"], table[hidden] [id^="S:"], :is(svg, math)[aria-hidden][id^="S:"]';
+const STAGING = [
+  'div[hidden][id^="S:"]',
+  'table[hidden][id^="S:"]',
+  'table[hidden] [id^="S:"]',
+  'svg[aria-hidden][id^="S:"]',
+  'math[aria-hidden][id^="S:"]',
+];
+export const STREAM_STAGING = STAGING.join(", ");
 
-/** The stand-ins of places in a template, which stay when their content never comes. */
-const STAND_IN = `[id^="${STAND_IN_PREFIX}B:"]`;
+/** Without the stand-ins of places in a template, which stay when their content never comes. */
+const ARRIVING = STAGING.map((element) => `${element}:not([id^="${STAND_IN_PREFIX}B:"])`).join(
+  ", ",
+);
 
 /** What React writes at the start of a boundary whose content still streams. */
 export const PENDING_BOUNDARY = "$?";
 
 /** Whether the page still streams, or React has yet to put content that arrived into place. */
 export function isStreaming(document: Document): boolean {
-  return (
-    document.readyState === "loading" ||
-    document.querySelector(`:is(${STREAM_STAGING}):not(${STAND_IN})`) !== null
-  );
+  return document.readyState === "loading" || document.querySelector(ARRIVING) !== null;
 }
 
 /** Whether `root` holds a boundary whose content still streams, or waits for React to show it. */
