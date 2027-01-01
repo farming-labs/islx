@@ -29,6 +29,11 @@
   items, options and shapes are rebuilt too.
 - A client component that clones such output (`asChild`) gives its props to the element itself, as it
   did for plain HTML.
+- A server tree describes server components that call the hooks of React Server Components: `use()`
+  with a promise, `useId`, `useMemo`, `useCallback` and `useDebugValue`, and the memo cache of the
+  React Compiler. Such a component stayed server HTML (`<f-html>`), and its client components became
+  islands that do not read the context around them. A component that calls another hook, such as
+  `useContext`, resolves as before.
 
 ## 0.0.32
 
