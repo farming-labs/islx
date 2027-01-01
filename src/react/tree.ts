@@ -197,33 +197,108 @@ function getHooksDispatcherSlot() {
   return null;
 }
 
-// Server components run outside React here. Any hook call reports the component as unsupported
+/** One call of a server component, and what its hooks gave it. */
+interface ComponentCall {
+  state: ResolveState;
+  render: (props: unknown, ref?: unknown) => unknown;
+  props: unknown;
+  forwardRef: boolean;
+  promises?: SettledPromise<unknown>[];
+  ids?: string[];
+  /** How many promises and ids it has asked for since it started. */
+  read: number;
+  named: number;
+  /** The promise that it cannot continue without. */
+  waits?: Promise<unknown>;
+}
+
+let currentCall: ComponentCall;
+
+const followed = /* @__PURE__ */ new WeakMap<object, SettledPromise<unknown>>();
+
+/** What is known of a component's promise goes on one of our own. It can have properties itself. */
+function followThenable(value: PromiseLike<unknown>): SettledPromise<unknown> {
+  let promise = followed.get(value);
+  if (!promise) {
+    promise = followPromise(Promise.resolve(value).then((settled) => settled));
+    followed.set(value, promise);
+  }
+  return promise;
+}
+
+/** Ends a component that reads a promise, as React does. It is called again with the value. */
+const WAITS = /* @__PURE__ */ Symbol("islx.waits");
+
+/** What the hooks that React Server Components support do there. */
+const serverHooks: Record<string, (...args: any[]) => unknown> = {
+  use(value: unknown) {
+    if (!isThenable(value)) throw new UnsupportedNode("reads a context");
+    // The component makes its promises again when it is called again. The first ones count. The
+    // others can reject too, which stops the server when nothing follows them.
+    const latest = followThenable(value);
+    const promise = ((currentCall.promises ??= [])[currentCall.read++] ??= latest);
+    if (promise.status === "fulfilled") return promise.value;
+    if (promise.status === "rejected") throw promise.reason;
+    currentCall.waits = promise;
+    throw WAITS;
+  },
+  useId() {
+    const { state } = currentCall;
+    // Layouts, pages and islands are trees of their own in one document, each with its scope.
+    return ((currentCall.ids ??= [])[currentCall.named++] ??=
+      `_${state.idPrefix}S_${(state.nextHookId++).toString(32)}_`);
+  },
+  useCallback: (callback: unknown) => callback,
+  useDebugValue() {},
+  useMemo: (create: () => unknown) => create(),
+  // What the React Compiler makes of a component. The values of an earlier render never exist here.
+  useMemoCache: (size: number) =>
+    Array.from({ length: size }, () => Symbol.for("react.memo_cache_sentinel")),
+};
+
+// Server components run outside React here. Any other hook reports the component as unsupported
 // instead of failing with React's "invalid hook call", and the component renders as server HTML,
 // where React runs it with its real dispatcher.
-const unsupportedHooksDispatcher = /* @__PURE__ */ new Proxy(
-  {},
-  {
-    get(_target, name) {
-      return () => {
+const serverHooksDispatcher = /* @__PURE__ */ new Proxy(serverHooks, {
+  get(hooks, name) {
+    return (
+      hooks[String(name)] ??
+      (() => {
         throw new UnsupportedNode(`calls ${String(name)}()`);
-      };
-    },
+      })
+    );
   },
-);
+});
 
-function callServerComponent(
-  render: (props: unknown, ref?: unknown) => unknown,
-  props: unknown,
-  forwardRef: boolean,
-): unknown {
-  const slot = getHooksDispatcherSlot();
+function callServerComponent(call: ComponentCall): unknown {
+  const { render, props } = call;
+  const { slot } = call.state;
   const previous = slot?.get();
-  slot?.set(unsupportedHooksDispatcher);
+  const previousCall = currentCall;
+  slot?.set(serverHooksDispatcher);
+  currentCall = call;
   try {
-    return forwardRef ? render(props, null) : render(props);
+    const output = call.forwardRef ? render(props, null) : render(props);
+    return call.waits && isThenable(output)
+      ? output.then(undefined, (error) => callAgain(call, error))
+      : output;
+  } catch (error) {
+    return callAgain(call, error);
   } finally {
+    currentCall = previousCall;
     slot?.set(previous);
   }
+}
+
+/** Calls a component again once the promise that it reads has settled. */
+function callAgain(call: ComponentCall, error: unknown): unknown {
+  if (error !== WAITS) throw error;
+  const again = () => {
+    call.read = call.named = 0;
+    call.waits = undefined;
+    return callServerComponent(call);
+  };
+  return call.waits!.then(again, again);
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -315,6 +390,11 @@ interface ResolveContext {
 
 interface ResolveState {
   nextId: number;
+  /** Where React keeps the hooks that components call. */
+  slot: ReturnType<typeof getHooksDispatcherSlot>;
+  /** For the ids that `useId` makes. */
+  idPrefix: string;
+  nextHookId: number;
   components: Map<string, React.ComponentType<any>>;
   serverHtml: Map<number, React.ReactNode>;
   chunks: Map<number, { encoded: Promise<TreeValue>; chunk?: SettledPromise<React.ReactNode> }>;
@@ -336,6 +416,19 @@ interface ResolveState {
    * writing every element of every page into a module-wide WeakMap did.
    */
   hostSizes?: Map<object, number | null>;
+}
+
+/** What the components of a tree get: their hooks, and the ids of a tree with this scope. */
+function createComponentState(
+  scope = "",
+): Pick<ResolveState, "nextId" | "slot" | "idPrefix" | "nextHookId"> {
+  return {
+    slot: getHooksDispatcherSlot(),
+    nextId: 0,
+    // Any scope is part of an id that a CSS selector can name.
+    idPrefix: scope.replace(/[^a-z0-9]/gi, (char) => `_${char.charCodeAt(0).toString(16)}`),
+    nextHookId: 1,
+  };
 }
 
 function isServerHtmlPart(value: TreeValue): boolean {
@@ -779,11 +872,14 @@ function resolveElementType(
   if ((type as { prototype?: { isReactComponent?: unknown } }).prototype?.isReactComponent) {
     throw new UnsupportedNode("is a class component");
   }
-  const rendered = callServerComponent(
-    type as (props: unknown, ref?: unknown) => unknown,
+  const rendered = callServerComponent({
+    state,
+    render: type as ComponentCall["render"],
     props,
     forwardRef,
-  );
+    read: 0,
+    named: 0,
+  });
   return after(isThenable(rendered) ? Promise.resolve(rendered) : rendered, (value) =>
     after(resolveValue(state, value, context, new Set()), (resolved) =>
       key === null ? resolved : classifyStaticFragment(state, { $: "f", k: key, c: resolved }),
@@ -1428,15 +1524,15 @@ export async function renderServerTree(
   const hook = getIslandServerHook();
   if (!hook) throw new Error("islx: renderServerTree needs @farm.js/islx/react/server imported");
   const isolate = options.isolate ?? isolateIslands;
+  const scope = options.scope;
   const state: ResolveState = {
-    nextId: 0,
+    ...createComponentState(scope),
     components: new Map(),
     serverHtml: new Map(),
     chunks: new Map(),
     actions: new Map(),
     staticHtml: new Map(),
   };
-  const scope = options.scope;
   const tree = await resolveValue(state, element, { parserSensitive: false }, new Set());
   const held = options.held && options.held.size > 0 ? options.held : null;
   const encode: EncodeTreePayload = (payload) => {
@@ -2035,7 +2131,7 @@ export async function renderSlotTree(
   const hook = getIslandServerHook();
   if (!hook) throw new Error("islx: an island rendered without @farm.js/islx/react/server");
   const state: ResolveState = {
-    nextId: 0,
+    ...createComponentState(scope),
     components: new Map(),
     serverHtml: new Map(),
     chunks: new Map(),

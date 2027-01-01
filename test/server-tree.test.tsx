@@ -1,5 +1,16 @@
 // @vitest-environment jsdom
-import React, { act, createContext, use, useContext, useId, useState, type ReactNode } from "react";
+import React, {
+  act,
+  createContext,
+  use,
+  useCallback,
+  useContext,
+  useDebugValue,
+  useId,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import { renderToReadableStream } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -185,9 +196,12 @@ async function HomePage() {
   );
 }
 
-// Calls a hook, so a server tree keeps it as server HTML, as it keeps Farm's Link.
+/** Server components read it, which a server tree cannot describe. */
+const Locale = createContext("en");
+
+// Reads a context, so a server tree keeps it as server HTML, as it keeps Farm's Link.
 function ServerLink(props: React.ComponentProps<"a">) {
-  useId();
+  useContext(Locale);
   return <a {...props} />;
 }
 
@@ -202,9 +216,9 @@ async function LinkPage() {
   );
 }
 
-// Calls a hook too, and declares the anchor it renders on the server, as Farm's Link does.
+// Reads it too, and declares the anchor it renders on the server, as Farm's Link does.
 function NavLinkSource(props: React.ComponentProps<"a">) {
-  useId();
+  useContext(Locale);
   return <a {...props} data-link="" />;
 }
 const NavLink = defineHostElement(NavLinkSource, (props) => <a {...props} data-link="" />);
@@ -353,11 +367,100 @@ describe("server tree pages", () => {
     expect(container.querySelector("#page")!.textContent).toBe("slow:open");
   });
 
-  it("keeps a server component that calls hooks as server HTML whose client components are islands", async () => {
-    function UsesHooks() {
-      const id = useId();
+  it("describes a server component that calls the hooks of React Server Components", async () => {
+    const calls: string[] = [];
+    const load = async (name: string) => {
+      calls.push(name);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return name;
+    };
+    // The React Compiler gives every component a memo cache.
+    const { c } = (React as unknown as Record<string, { c(size: number): unknown[] }>)[
+      "__COMPILER_RUNTIME"
+    ]!;
+    function Field({ label, children }: { label: Promise<string>; children: ReactNode }) {
+      const [id, hint] = [useId(), useId()];
+      const cache = c(1);
+      if (cache[0] !== Symbol.for("react.memo_cache_sentinel")) throw new Error("a used cache");
+      // Another call makes another promise. React reads the first one.
+      const unit = use(load("unit"));
+      const text = useMemo(() => `${use(label)} (${unit})`, [label, unit]);
+      const same = useCallback(() => text, [text]);
+      useDebugValue(text);
       return (
-        <div data-id={id}>
+        <p>
+          <label htmlFor={id}>{same()}</label>
+          <input id={id} aria-describedby={hint} />
+          <span id={hint}>{children}</span>
+        </p>
+      );
+    }
+    async function Name({ label }: { label: Promise<string> }) {
+      const text = use(label);
+      await Promise.resolve();
+      return <b>{text}</b>;
+    }
+    async function Page() {
+      const label = load("size");
+      return (
+        <>
+          <Field label={label}>
+            <PageButton label="one" />
+          </Field>
+          <Field label={label}>
+            <PageButton label="two" />
+          </Field>
+          <Name label={label} />
+        </>
+      );
+    }
+    const html = await renderPage(<Page />);
+    expect(html).not.toContain("<f-html");
+    expect(calls).toEqual(["size", "unit", "unit", "unit", "unit"]);
+
+    const { container, errors } = await hydratePage(html);
+    expect(errors).toEqual([]);
+    expect([...container.querySelectorAll("label")].map((label) => label.textContent)).toEqual([
+      "size (unit)",
+      "size (unit)",
+    ]);
+    expect(container.querySelector("b")!.textContent).toBe("size");
+    const ids = Array.from(container.querySelectorAll('[id^="_S_"]'), ({ id }) => id);
+    expect(ids).toEqual(["_S_1_", "_S_2_", "_S_3_", "_S_4_"]);
+    expect(container.querySelector("label")!.control!.id).toBe("_S_1_");
+    await click(container, "#header");
+    expect(container.querySelector("#page")!.textContent).toBe("one:open");
+  });
+
+  it("fails where a server component reads a promise that rejects", async () => {
+    const Broken = ({ data }: { data: Promise<string> }) => <p>{use(data)}</p>;
+    const Page = async () => <Broken data={Promise.reject(new Error("no data"))} />;
+    await expect(renderPage(<Page />)).rejects.toThrow("no data");
+  });
+
+  it("handles every promise that a server component makes for use()", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const load = async (name: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (name === "stock") throw new Error("no stock");
+      return name;
+    };
+    // Called again after each promise, it makes them again.
+    const Product = () => <p>{`${use(load("name"))}: ${use(load("stock"))}`}</p>;
+    try {
+      await expect(renderPage(<Product />)).rejects.toThrow("no stock");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("keeps a server component that reads a context as server HTML whose client components are islands", async () => {
+    function UsesHooks() {
+      return (
+        <div data-lang={useContext(Locale)}>
           <Counter />
         </div>
       );
@@ -448,9 +551,8 @@ describe("server tree pages", () => {
 
   it("keeps server HTML a client component renders only later, such as a closed folder's icon", async () => {
     function Icon() {
-      const id = useId();
       return (
-        <svg data-id={id}>
+        <svg data-lang={useContext(Locale)}>
           <title>icon</title>
         </svg>
       );
@@ -491,9 +593,9 @@ describe("server tree pages", () => {
     expect(container.querySelector("#island")!.textContent).toBe("1");
   });
 
-  // A hook makes it server HTML, like a component of a library that reads a context.
+  // Its context makes it server HTML, like a component of a library.
   function Skeleton() {
-    return <i data-skeleton={useId()}>skeleton</i>;
+    return <i data-skeleton={useContext(Locale)}>skeleton</i>;
   }
   const LONG_TEXT = "Long enough to travel as the HTML of its element. ".repeat(3);
   async function Late({ children }: { children: ReactNode }) {
@@ -1128,9 +1230,27 @@ describe("server tree layouts", () => {
     layout.dispose();
   });
 
+  it("gives the trees of a page ids of their own", async () => {
+    const Field = ({ name }: { name: string }) => <input id={useId()} name={name} />;
+    const layout = async (scope: string, children: ReactNode) =>
+      renderServerTree(
+        <form>
+          <Field name={scope} />
+          <Outlet />
+        </form>,
+        { scope, outlets: { children } },
+      );
+    const page = await renderServerTree(<Field name="page" />);
+    const tree = await layout("/shop/a", await layout("/shop-a", page));
+    const stream = await renderToReadableStream(withinClientRoot(tree));
+    const html = await new Response(stream).text();
+    const ids = Array.from(html.matchAll(/<input id="([^"]+)"/g), ([, id]) => id);
+    expect(ids).toEqual(["__2fshop_2faS_1_", "__2fshop_2daS_1_", "_S_1_"]);
+  });
+
   it("keeps server HTML its client components render only later", async () => {
     function Icon() {
-      useId();
+      useContext(Locale);
       return <svg />;
     }
     const html = await renderRoute(
