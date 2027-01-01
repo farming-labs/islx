@@ -34,6 +34,7 @@
   React Compiler. Such a component stayed server HTML (`<f-html>`), and its client components became
   islands that do not read the context around them. A component that calls another hook, such as
   `useContext`, resolves as before.
+- The server makes a server tree and its payload in about half the time. The HTML is the same.
 
 ## 0.0.32
 
