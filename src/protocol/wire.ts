@@ -41,6 +41,14 @@ export const HTML_ELEMENT = "f-html";
  */
 export const HTML_TEMPLATE_ELEMENT = "template";
 /**
+ * On the script after such a template, which removes itself. React finds no place of Suspense
+ * content in a template, and drops the content. The script gives each place a stand-in in the
+ * document: a hidden element with a copy of it, where React puts the content.
+ */
+export const STAND_IN_ATTRIBUTE = "stand-in";
+/** A stand-in's id is this and the id of the place. Islands in it wait, as in all late content. */
+export const STAND_IN_PREFIX = "S:";
+/**
  * The script type of a promise's outcome, written when it settles: `{"v":value}`, or `{"e":1}` for
  * a rejection. Its `name` attribute names the promise.
  */

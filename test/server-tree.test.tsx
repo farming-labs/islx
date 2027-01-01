@@ -15,7 +15,7 @@ import { createRoot, hydrateRoot } from "react-dom/client";
 import { renderToReadableStream } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getValueStore } from "@farm.js/islx/client";
-import { createIsland, defineHostElement } from "@farm.js/islx/react";
+import { createIsland, defineHostElement, IslandsProvider } from "@farm.js/islx/react";
 import {
   createHydrationRuntime,
   createServerHtml,
@@ -24,6 +24,7 @@ import {
   withinClientRoot,
 } from "@farm.js/islx/react/client";
 import { parseHeldValues } from "@farm.js/islx/server";
+import { fillTemplates } from "../src/client/streamed-script";
 import { Outlet, renderServerTree } from "@farm.js/islx/react/server";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -261,10 +262,21 @@ async function renderPage(element: ReactNode) {
   return new Response(stream).text();
 }
 
-async function hydratePage(html: string) {
+/** Runs the inline scripts of a page, as the parser does in a browser. */
+function runScripts(container: Element) {
+  for (const script of container.querySelectorAll<HTMLScriptElement>("script:not([type])")) {
+    const current = vi.spyOn(document, "currentScript", "get").mockReturnValue(script);
+    (0, eval)(script.textContent!);
+    current.mockRestore();
+    script.remove();
+  }
+}
+
+async function hydratePage(html: string, streamed = false) {
   const container = document.createElement("div");
   container.innerHTML = html;
   document.body.append(container);
+  if (streamed) runScripts(container);
   const { runtime, ServerHtml } = createClientRuntime();
   const page = await createServerTreeElement(container.querySelector("#page-root")!, {
     load,
@@ -639,6 +651,70 @@ describe("server tree pages", () => {
     expect(textOf(container.querySelector("em")!.parentElement!)).toBe(
       `iconfirst skeleton${LONG_TEXT} second`,
     );
+  });
+
+  it("shows Suspense content that streams into server HTML a client component renders later", async () => {
+    function Section({ children }: { children: ReactNode }) {
+      return <section lang={useContext(Locale)}>{children}</section>;
+    }
+    async function Broken(): Promise<never> {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      throw new Error("broken");
+    }
+    async function Page() {
+      return (
+        <>
+          <Disclosure icon="icon">
+            <Section>
+              <React.Suspense fallback={<i>loading</i>}>
+                <Late>
+                  first <React.Suspense fallback="loading">{<Late>second</Late>}</React.Suspense>
+                </Late>
+              </React.Suspense>
+            </Section>
+            <Section>
+              <React.Suspense fallback="failed">
+                <Broken />
+              </React.Suspense>
+            </Section>
+          </Disclosure>
+          <PageButton label="tree" />
+        </>
+      );
+    }
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const page = (
+      <IslandsProvider nonce="secret">{await renderServerTree(<Page />, {})}</IslandsProvider>
+    );
+    const html = await new Response(await renderToReadableStream(routeTree(page))).text();
+    expect(log.mock.calls).toEqual([[new Error("broken")]]);
+    log.mockRestore();
+    expect(html).toContain('<div hidden id="S:0">');
+    expect(html).toContain('<script stand-in="" nonce="secret">');
+
+    const { container, errors } = await hydratePage(html, true);
+    expect(errors).toEqual([]);
+    await click(container, "#header");
+    expect(container.querySelector("#page")!.textContent).toBe("tree:open");
+    await click(container, ".disclosure");
+    const sections = Array.from(container.querySelectorAll("section"), (section) =>
+      textOf(section),
+    );
+    expect(sections).toEqual(["first second", "failed"]);
+  });
+
+  it("waits for the script that gives late content its place in a template", () => {
+    const container = document.createElement("div");
+    container.innerHTML = `<template name="0"><!--$?--><template id="B:0"></template>loading<!--/$--></template>`;
+    document.body.append(container);
+    const readyState = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+    expect(fillTemplates(container)).toBe(true);
+    // A policy stopped it, and the parser went on.
+    container.insertAdjacentHTML("beforeend", "<script stand-in></script><p></p>");
+    expect(fillTemplates(container)).toBe(false);
+    container.querySelector("script")!.remove();
+    readyState.mockReturnValue("interactive");
+    expect(fillTemplates(container)).toBe(false);
   });
 
   it("hydrates when Suspense content that a client component does not render fails", async () => {

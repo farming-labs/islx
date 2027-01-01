@@ -165,18 +165,21 @@ function resolveRenderState(): IslandRenderState | null {
 
 /**
  * Gives islands a render's settings when the framework renders the page itself (not through
- * `renderToStream`): which values the browser holds, and which this render already wrote.
+ * `renderToStream`): which values the browser holds, which this render already wrote, and the
+ * nonce of a Content Security Policy.
  */
 export function IslandsProvider({
   held = null,
+  nonce,
   children,
 }: {
   held?: ReadonlySet<string> | null;
+  nonce?: string;
   children?: React.ReactNode;
 }): React.ReactElement {
   const state = React.useMemo<IslandRenderState>(
-    () => ({ held: held && held.size > 0 ? held : null, sent: new Set() }),
-    [held],
+    () => ({ held: held && held.size > 0 ? held : null, sent: new Set(), nonce }),
+    [held, nonce],
   );
   return React.createElement(getContexts().render.Provider, { value: state }, children);
 }
@@ -205,6 +208,13 @@ export interface IslandRenderState {
    * runtime runs, so an island later in the render, or in a boundary that streams later, finds it.
    */
   sent: Set<string>;
+  /** The Content Security Policy nonce of the response, for the scripts of this render. */
+  nonce?: string;
+}
+
+/** @internal The nonce for a script that a component renders. */
+export function useNonce(): string | undefined {
+  return (React.useContext(getContexts().render) ?? resolveRenderState())?.nonce;
 }
 
 /** Tagged objects the runtime made (slots), as opposed to app data with a "$" key. */
