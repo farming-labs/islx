@@ -195,17 +195,12 @@ async function call(
       body = form;
     }
   }
-  const response = await fetch(page, {
-    method: "POST",
-    headers,
-    body,
-    credentials: "same-origin",
-  });
+  const init = { method: "POST", headers, body, credentials: "same-origin" } as const;
+  const response = await (request?.fetch?.(page, init) ?? fetch(page, init));
   if (response.headers.get(ACTION_STALE_HEADER)) {
     location.reload();
     return STALE;
   }
-  request?.onResponse?.(response);
   if (!response.ok) {
     const error = new Error(`Server action failed: ${response.status}`) as ActionResponseError;
     error.response = response;

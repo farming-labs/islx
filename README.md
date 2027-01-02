@@ -46,8 +46,8 @@ import { transformActions } from "@farm.js/islx/compiler";
     deploy reloads the page;
   - calls that a framework's interceptor marks as `readOnly`, when it calls `next` at once, run
     together and without a refresh;
-  - the answer's headers for a framework's interceptor (`onResponse`), before the page refreshes
-    or follows a redirect;
+  - a framework's interceptor can send the call itself (`fetch`), to add to the request and take
+    what its server added to the answer, before the page refreshes or follows a redirect;
   - same-origin checks, a body size limit, and errors that never reach the browser.
 - **React islands.** `createIsland` renders a client component as server HTML plus its props;
   `renderToStream` renders a page (leaving out values the browser holds); the hydration runtime
@@ -326,7 +326,7 @@ A framework that renders pages itself (Farm does) uses the pieces directly inste
 | A link (or component) that reads context but renders one element      | `defineHostElement(Link, (props) => <a {...props} />)`: a server tree holds that element instead of an `<f-html>` part, so a parent's `> *` and `:first-child` reach it                                                                 |
 | Hydrate                                                               | `createHydrationRuntime({ load, schedule?, wrap?, report? })`, `createServerHtml(runtime)`                                                                                                                                              |
 | Hold early clicks                                                     | inline `PREHYDRATION_SCRIPT` in the page                                                                                                                                                                                                |
-| Actions                                                               | `handleAction(request, { allowedOrigins, bodySizeLimit, run, mapError, renderFormState })`; `setActionNavigator({ refresh, navigate })`; `setActionInterceptor((call, next) => next({ headers, readOnly, onResponse }))`                |
+| Actions                                                               | `handleAction(request, { allowedOrigins, bodySizeLimit, run, mapError, renderFormState })`; `setActionNavigator({ refresh, navigate })`; `setActionInterceptor((call, next) => next({ headers, readOnly, fetch }))`                |
 | Navigation with its router                                            | send `F-Values` (`valueHeaders()`), `F-Layouts`, `F-Render`; `refreshDocument` / `swapDocument` or its own swap                                                                                                                         |
 
 ## Planned

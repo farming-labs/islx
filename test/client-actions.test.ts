@@ -299,7 +299,13 @@ describe("an action interceptor", () => {
       refresh: () => void steps.push("refresh"),
     });
     setActionInterceptor((_call, next) =>
-      next({ onResponse: (response) => steps.push(response.headers.get("x-changed")!) }),
+      next({
+        async fetch(url, init) {
+          const response = await fetch(url, init);
+          steps.push(response.headers.get("x-changed")!);
+          return response;
+        },
+      }),
     );
     const save = createServerReference("save-answered");
     await save();
