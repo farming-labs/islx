@@ -2,11 +2,10 @@
 
 ## 0.0.35
 
-- A framework's action interceptor can read the headers of the server's answer:
-  `next({ onResponse(response) {} })`. It runs before the page refreshes or follows a redirect, for
-  every answer but the one to an action from an older deploy, which reloads the page. An answer that
-  redirects had no other way to tell the browser which data the action changed, so the next page
-  could show cached data from before.
+- A framework's action interceptor can send the call itself: `next({ fetch(url, init) {} })`. It
+  gets the answer before the page refreshes or follows a redirect, whatever its status. So the
+  framework's server can add to an answer, such as the data an action changed before it redirected,
+  or the page rendered again, which saves the request that refreshes it.
 
 ## 0.0.34
 

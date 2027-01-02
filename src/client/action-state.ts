@@ -34,12 +34,11 @@ export interface ActionRequestInit {
    */
   readOnly?: boolean;
   /**
-   * Gets the server's answer, whatever its status, before the page refreshes or follows a redirect:
-   * what the framework's server side says in its headers holds for the page that comes next. islx
-   * reads the body, so leave it alone. Not called for an action from an older deploy, which
-   * reloads the page.
+   * Sends the call, in place of the global `fetch`. A framework can add to the request and read its
+   * own headers, or its own part of the body, off the answer before the page refreshes or follows
+   * a redirect. It returns the answer islx's server made.
    */
-  onResponse?(response: Response): void;
+  fetch?(url: string, init: RequestInit & { headers: Record<string, string> }): Promise<Response>;
 }
 
 /** What a call rejects with when the server answers it with an error status. */
