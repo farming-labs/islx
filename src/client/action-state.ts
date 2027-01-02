@@ -33,6 +33,13 @@ export interface ActionRequestInit {
    * when `next` is called before the interceptor returns; otherwise later calls wait as usual.
    */
   readOnly?: boolean;
+  /**
+   * Gets the server's answer, whatever its status, before the page refreshes or follows a redirect:
+   * what the framework's server side says in its headers holds for the page that comes next. islx
+   * reads the body, so leave it alone. Not called for an action from an older deploy, which
+   * reloads the page.
+   */
+  onResponse?(response: Response): void;
 }
 
 /** What a call rejects with when the server answers it with an error status. */

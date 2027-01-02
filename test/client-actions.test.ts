@@ -284,6 +284,30 @@ describe("an action interceptor", () => {
     expect(order).toEqual(["refresh", "send gone", "navigate /login"]);
   });
 
+  it("gets the answer before the page follows a redirect, refreshes or throws", async () => {
+    const steps: string[] = [];
+    mockFetch(
+      (_sent, index) =>
+        [
+          json({ redirect: "/done" }, { "x-changed": "first" }),
+          json({ result: 2 }, { "x-changed": "second" }),
+          new Response("", { status: 500, headers: { "x-changed": "third" } }),
+        ][index]!,
+    );
+    setActionNavigator({
+      navigate: (href) => void steps.push(`navigate ${href}`),
+      refresh: () => void steps.push("refresh"),
+    });
+    setActionInterceptor((_call, next) =>
+      next({ onResponse: (response) => steps.push(response.headers.get("x-changed")!) }),
+    );
+    const save = createServerReference("save-answered");
+    await save();
+    expect(await save()).toBe(2);
+    await expect(save()).rejects.toThrow("Server action failed: 500");
+    expect(steps).toEqual(["first", "navigate /done", "second", "refresh", "third"]);
+  });
+
   it("reports the redirect of each read of one action", async () => {
     const release: (() => void)[] = [];
     mockFetch(async (_sent, index) => {
