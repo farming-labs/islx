@@ -205,6 +205,7 @@ async function call(
     location.reload();
     return STALE;
   }
+  request?.onResponse?.(response);
   if (!response.ok) {
     const error = new Error(`Server action failed: ${response.status}`) as ActionResponseError;
     error.response = response;

@@ -177,7 +177,9 @@ result of the call that sent it. The browser runs calls one at a time, in order,
 page after each one (a redirect navigates instead). A call that only reads (`readOnly` in the
 interceptor's `next`) waits for the earlier calls that may write, and runs beside other reads; no
 call waits for it, and no refresh follows it. The interceptor calls `next` before it returns:
-after that, later calls wait for this one as for any other.
+after that, later calls wait for this one as for any other. A framework's server side can add
+headers to an answer. The interceptor reads them with `onResponse`, which runs before the refresh
+or the redirect's navigation.
 
 **Posted by a form without JavaScript:** React writes the fields while it renders the form, for
 `<form action>` and `<button formAction>`:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.35
+
+- A framework's action interceptor can read the headers of the server's answer:
+  `next({ onResponse(response) {} })`. It runs before the page refreshes or follows a redirect, for
+  every answer but the one to an action from an older deploy, which reloads the page. An answer that
+  redirects had no other way to tell the browser which data the action changed, so the next page
+  could show cached data from before.
+
 ## 0.0.34
 
 - A framework's action interceptor can mark a call that only reads: `next({ readOnly: true })`. Such
